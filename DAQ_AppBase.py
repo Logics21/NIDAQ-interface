@@ -19,7 +19,8 @@ Subclass hooks (all optional, all no-ops by default):
     _extra_unlock()           undo of the above
     _lock_axis_controls()     take a plot-selection hold (lock_plot_selection)
     _unlock_axis_controls()   default releases the hold owned by APP_NAME
-    _extra_shutdown()         hardware to release beyond zeroing AO
+    _extra_shutdown()         hardware to release beyond zeroing AO and
+                              resetting the DO lines written via _do_write_line
     _release_blocked_workers()  wake a worker parked on an Event, for Force Stop
     _on_close_cleanup()       app-specific teardown inside closeEvent
 """
@@ -189,6 +190,12 @@ class AOTestDialog(QDialog):
         self._is_running    = False
         self._abort         = False
         self._worker_thread = None
+        # DO lines this app has written through _do_write_line, as
+        # {line: device}. Only these are de-energized on Force Stop / Close,
+        # so lines the app never touched (another app's, or one set by hand
+        # in the main window) are left as they are.
+        self._do_written    = {}
+        self._do_lock       = threading.Lock()
 
         self._signals = self.SIGNALS_CLASS()
         self._signals.status_changed.connect(self._on_status_changed)
@@ -365,7 +372,11 @@ class AOTestDialog(QDialog):
         pass
 
     def _safe_shutdown(self):
-        """Zero every configured AO channel, then run app-specific teardown.
+        """Zero every configured AO channel, de-energize the DO lines this app
+        wrote (see _do_write_line), then run app-specific teardown.
+
+        All AO channels, not only the ones this app drove: the main app will
+        not start while any AO is left running, so they are reset by default.
 
         Called on close AND on force-stop. Safe whether or not the worker is
         still alive — worst case is a brief task conflict, which is caught.
@@ -389,7 +400,46 @@ class AOTestDialog(QDialog):
                     print(f"{self.APP_NAME} shutdown: could not zero AO {ch}:\n"
                           + traceback.format_exc())
 
+        self._reset_written_do()
         self._extra_shutdown()
+
+    # ------------------------------------------------------------------
+    # Digital outputs
+    # ------------------------------------------------------------------
+
+    def _do_write_line(self, device, channel_str, state):
+        """Write one DO line and remember it for shutdown.
+
+        Raises whatever nidaqmx raises; the caller decides how to report it.
+        The line is recorded before the write, so a write that fails part
+        way is still reset on shutdown.
+        """
+        with self._do_lock:
+            self._do_written[channel_str] = device
+        with nidaqmx.Task() as t:
+            t.do_channels.add_do_chan(f"{device}/{channel_str}")
+            t.write(bool(state))
+        mw = self.main_window
+        if mw is not None and hasattr(mw, 'notify_digital_state'):
+            mw.notify_digital_state(channel_str, bool(state))
+
+    def _reset_written_do(self):
+        """De-energize (write False) every DO line this app wrote, then
+        forget them. Lines it never wrote are not touched."""
+        with self._do_lock:
+            lines = list(self._do_written.items())
+            self._do_written.clear()
+        for ch, dev in lines:
+            try:
+                with nidaqmx.Task() as t:
+                    t.do_channels.add_do_chan(f"{dev}/{ch}")
+                    t.write(False)
+                mw = self.main_window
+                if mw is not None and hasattr(mw, 'notify_digital_state'):
+                    mw.notify_digital_state(ch, False)
+            except Exception:
+                print(f"{self.APP_NAME} shutdown: could not de-energize DO {ch}:\n"
+                      + traceback.format_exc())
 
     def _extra_shutdown(self):
         pass
