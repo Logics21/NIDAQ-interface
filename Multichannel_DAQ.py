@@ -83,7 +83,8 @@ from DAQ_Settings import (DAQSettingsWidget, DURATION_FACTORS, DURATION_UNITS,
                           log_daq_versions, row_channel_type,
                           ao_readback_channel, counter_info,
                           allocate_counters, unit_affine, unit_conversions,
-                          load_unit_tables,
+                          load_unit_tables, backup_settings_file,
+                          show_markdown_help,
                           timing_group as _timing_group)
 from DAQ_OutputSources import OutputSources
 
@@ -807,13 +808,60 @@ def _reload_settings_globals():
     with _apply_reloaded_settings().
     """
     global NO_SETTINGS
+    kept = _calibration_snapshot()
     try:
         _load_settings_into_globals()
     except Exception as e:
         print(f"Could not reload settings: {e}")
         return False
     NO_SETTINGS = False
+    _restore_calibration(kept)
     return True
+
+
+# Calibrate's offsets are session-only and never in the workbook, so a reload
+# would zero them. They are carried across for every input whose name, pin and
+# scaling are unchanged; one whose Mx, b or unit changed would be off by a
+# stale amount, so it starts uncalibrated instead.
+_CAL_KEY_COLS = ('Channel', 'Mx', 'b', 'Units')
+
+
+def _calibration_snapshot():
+    """{Device Name: (identity, error)} for each calibrated input."""
+    out = {}
+    try:
+        for _, row in default_settings.iterrows():
+            err = float(row['Error'])
+            if err != 0.0:
+                out[str(row['Device Name'])] = (
+                    tuple(str(row.get(c, '')) for c in _CAL_KEY_COLS), err)
+    except Exception:
+        pass
+    return out
+
+
+def _restore_calibration(kept):
+    if not kept:
+        return
+    restored, dropped = 0, []
+    for i, row in default_settings.iterrows():
+        entry = kept.pop(str(row['Device Name']), None)
+        if entry is None:
+            continue
+        ident, err = entry
+        if tuple(str(row.get(c, '')) for c in _CAL_KEY_COLS) != ident:
+            dropped.append(str(row['Device Name']))
+            continue
+        default_settings.loc[i, 'Error'] = err
+        if 'Error' in plot_options.columns and i in plot_options.index:
+            plot_options.loc[i, 'Error'] = err
+        restored += 1
+    dropped += list(kept)
+    if restored:
+        print(f"Calibration kept for {restored} input(s).")
+    if dropped:
+        print("Calibration cleared (channel removed, or its pin/Mx/b/unit "
+              f"changed): {', '.join(sorted(dropped))}")
 
 
 def _apply_reloaded_settings(window):
@@ -835,10 +883,10 @@ def _apply_reloaded_settings(window):
 def _make_settings_active(path, window):
     """Make the workbook at `path` the active configuration.
 
-    Copies it over the working settings file (unless it is that file),
-    reloads the globals and rebuilds `window`. Shared by Load Settings and
-    Load Session. Raises OSError if the copy fails; anything else raised comes
-    from applying it.
+    Copies it over the working settings file (unless it is that file), first
+    keeping the one it replaces as default_settings_backup.xlsx, then reloads
+    the globals and rebuilds `window`. Used by Load Session. Raises OSError
+    if the copy fails; anything else raised comes from applying it.
     """
     dest = _get_settings_path()
     try:
@@ -846,6 +894,7 @@ def _make_settings_active(path, window):
     except Exception:
         same = False
     if not same:
+        backup_settings_file(dest)
         shutil.copyfile(path, dest)
     if _reload_settings_globals():
         _apply_reloaded_settings(window)
@@ -923,8 +972,13 @@ def load_app_bar_visibility(path=None):
     return vis
 
 
-def _exec_settings_dialog(parent, on_saved):
-    """Open the DAQ Settings dialog modally, calling `on_saved` on each save."""
+def _exec_settings_dialog(parent, on_saved, load_path=None):
+    """Open the DAQ Settings dialog modally, calling `on_saved` on each save.
+
+    With `load_path`, that workbook is loaded into the form once the dialog is
+    on screen, exactly as Settings' own Load Settings button does: nothing is
+    active until the user clicks Save Settings.
+    """
     dlg = QDialog(parent)
     dlg.setWindowTitle("DAQ Settings")
     dlg.resize(1000, 680)
@@ -938,6 +992,9 @@ def _exec_settings_dialog(parent, on_saved):
         QTimer.singleShot(0, _restart_application)
     widget.restart_requested.connect(_restart)
     layout.addWidget(widget)
+    if load_path:
+        # After exec_() has shown the dialog, so its message sits on top of it.
+        QTimer.singleShot(0, lambda: widget.load_settings_file(load_path))
     dlg.exec_()
 
 
@@ -2364,9 +2421,9 @@ class ChannelSettings(QGroupBox):
         return self._window_visible(self._cal_window)
 
 
-    def edit_settings(self):
+    def edit_settings(self, load_path=None):
         # When the user saves, reload defaults and refresh the main UI.
-        _exec_settings_dialog(self, self._reload_and_refresh)
+        _exec_settings_dialog(self, self._reload_and_refresh, load_path)
 
         # Reset the DAQ after the settings dialog closes so any previously
         # reserved tasks/channels are fully released before the next run.
@@ -2377,9 +2434,11 @@ class ChannelSettings(QGroupBox):
                 print(f"DAQ reset on settings close: {e}")
 
     def load_settings_file(self):
-        """Pick a settings .xlsx, validate it, and (on confirm) make it the
-        active configuration: copy it over the working settings file, reload
-        the globals, and refresh the UI."""
+        """Pick a settings .xlsx, validate it, and open Settings with it loaded
+        into the form. It becomes active only when the user clicks Save
+        Settings there, the same as Settings' own Load Settings button, so
+        both routes behave alike and the file gets Save's checks against the
+        connected hardware before anything changes."""
         # Don't swap settings out from under a running acquisition.
         mw = self.parent
         if mw is not None and getattr(mw, "continue_running", False):
@@ -2399,43 +2458,8 @@ class ChannelSettings(QGroupBox):
             QMessageBox.critical(self, "Invalid Settings File", msg)
             return
 
-        dest = _get_settings_path()
-        try:
-            same = os.path.abspath(path) == os.path.abspath(dest)
-        except Exception:
-            same = False
-
-        reply = QMessageBox.question(
-            self, "Load Settings",
-            "Load and apply this settings file?\n\n"
-            f"{path}\n\n"
-            "It becomes the active configuration"
-            + ("." if same else f" and replaces:\n{dest}"),
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
-        if reply != QMessageBox.Yes:
-            return
-
-        try:
-            _make_settings_active(path, self.parent)
-        except OSError as e:
-            QMessageBox.critical(
-                self, "Load Failed",
-                f"Could not copy the settings file into place.\n\nDetails: {e}")
-            return
-        except Exception as e:
-            QMessageBox.critical(
-                self, "Load Failed",
-                f"The file was copied but could not be applied.\n\nDetails: {e}")
-            return
-
-        # Release any reserved tasks/channels so the next run starts clean.
-        if self.parent and hasattr(self.parent, 'reset_device'):
-            try:
-                self.parent.reset_device()
-            except Exception as e:
-                print(f"DAQ reset on settings load: {e}")
-
-        print(f"Settings loaded and active: {path}")
+        # edit_settings resets the DAQ when Settings closes, as after any edit.
+        self.edit_settings(load_path=path)
 
     def _reload_and_refresh(self):
         if _reload_settings_globals():
@@ -2652,8 +2676,15 @@ class PlotSettings(QGroupBox):
         self.axis_ranges_button = QPushButton("Axis Ranges")
         self.axis_ranges_button.clicked.connect(self.open_axis_ranges)
         layout.addWidget(self.axis_ranges_button, r, 0, 1, 3)
-        # Off: Run autoranges every axis and the Axis Ranges choices sit unused.
+        # On: each Run starts every axis at its Axis Ranges choice.
+        # Off: the Axis Ranges choices sit unused and each axis starts where the
+        # previous run's graph left it (GraphData.carried_ranges), the X range
+        # dropped if the X quantity changed. See create_graph.
         self.apply_ranges_var = QCheckBox("Apply on Run")
+        self.apply_ranges_var.setToolTip(
+            "On: every Run starts each axis at its Axis Ranges choice.\n"
+            "Off: each axis starts where the previous run left it\n"
+            "(X is reset if you changed what X is).")
         self.apply_ranges_var.toggled.connect(self.axis_ranges_button.setEnabled)
         layout.addWidget(self.apply_ranges_var, r, 3, 1, 2)
         self.axis_ranges_button.setEnabled(self.apply_ranges_var.isChecked())
@@ -3512,8 +3543,13 @@ class Apps(QGroupBox):
             QMessageBox.warning(
                 self, "DAQ Running",
                 f"Stop the DAQ acquisition before opening {spec['label']}.\n\n"
-                "Press 'Stop' in the Output panel, then try again."
+                "Press 'Stop' in the Session Actions panel, then try again."
             )
+            return
+
+        # Guard: apps that drive outputs need an output channel to drive.
+        if spec['requires_ao_channels'] and len(default_settings_output) == 0:
+            self._explain_no_output_channels(spec['label'])
             return
 
         dlg = self.ensure_app_dialog(app_id)
@@ -3528,6 +3564,30 @@ class Apps(QGroupBox):
         dlg.raise_()
         if mw is not None:
             mw.refresh_app_availability()
+
+    def _explain_no_output_channels(self, label):
+        """Say why an output app will not open, offering to open Settings
+        when they can be changed right now (see _refresh_settings_actions)."""
+        mw = self.parent
+        action = getattr(mw, 'system_settings_action', None)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle("No Output Channels")
+        box.setText(f"{label} needs an output channel, but none are configured.")
+        box.setInformativeText(
+            "Open Edit → System Settings, tick the channels to use on the "
+            "Output Channels tab, and Save. Then open "
+            f"{label} again.")
+        open_btn = None
+        if action is not None and action.isEnabled():
+            open_btn = box.addButton("Open Settings", QMessageBox.AcceptRole)
+            box.addButton(QMessageBox.Cancel)
+            box.setDefaultButton(open_btn)
+        else:
+            box.addButton(QMessageBox.Ok)
+        box.exec_()
+        if open_btn is not None and box.clickedButton() is open_btn:
+            action.trigger()
 
     def _wire_app_dialog(self, app_id, spec, dlg):
         """Hook a freshly built dialog up to the main window."""
@@ -3772,26 +3832,79 @@ class VoltageContinuousInput(QMainWindow):
         """(x_name, channels) to save a recovered recording by."""
         return self._read_recording_meta(folder) or self._all_channels_meta()
 
+    # Leftovers a recovery did not save are moved here, one folder per start,
+    # so a new recording -- which writes chunk_000000... and held_0001... into
+    # _daq_cache -- can never overwrite them or mix with them.
+    _RECOVERY_DIR_NAME = '_daq_recovery'
+
     def _check_for_orphaned_chunks(self):
         """On startup, offer to recover recordings left behind by a crash.
 
-        Two kinds can be left: an unfinished recording's chunk files at the top
-        of the cache folder, and held runs' folders (held_NNNN). With no held
-        runs it is saved as one file, as before; with held runs everything goes
-        into one Excel workbook, a sheet per run.
+        Looks in the cache folder (_daq_cache) and in every folder kept from an
+        earlier start (_daq_recovery\\<time>), offering each in turn. Data is
+        deleted only once it is saved or the user chooses No. Anything else --
+        a cancelled file dialog, a failed write, no settings to read it with --
+        keeps it: moved out of the cache so new recordings cannot touch it, and
+        offered again at the next start.
         """
-        orphans = sorted(glob.glob(os.path.join(self.record_chunks_dir, 'chunk_*.npz')))
-        held_dirs = sorted(d for d in glob.glob(os.path.join(self.record_chunks_dir, 'held_*'))
-                           if os.path.isdir(d))
-        if not orphans and not held_dirs:
+        recovery_root = os.path.join(_app_dir(), self._RECOVERY_DIR_NAME)
+        kept = sorted(d for d in glob.glob(os.path.join(recovery_root, '*'))
+                      if os.path.isdir(d))
+        for folder in [self.record_chunks_dir] + kept:
+            handled = self._offer_recovery(folder)
+            if folder == self.record_chunks_dir and not handled:
+                self._park_leftovers(recovery_root)
+        try:
+            os.rmdir(recovery_root)
+        except Exception:
+            pass   # still holds kept data, or doesn't exist -- fine
+        self.chunk_files = []
+        self.chunk_sample_counts = []
+
+    @staticmethod
+    def _leftovers(folder):
+        """(unfinished recording's chunk files, held-run folders) in `folder`."""
+        orphans = sorted(glob.glob(os.path.join(folder, 'chunk_*.npz')))
+        held = sorted(d for d in glob.glob(os.path.join(folder, 'held_*'))
+                      if os.path.isdir(d))
+        return orphans, held
+
+    def _park_leftovers(self, recovery_root):
+        """Move the cache's leftovers into a new _daq_recovery\\<time> folder."""
+        orphans, held = self._leftovers(self.record_chunks_dir)
+        if not orphans and not held:
             return
+        meta = os.path.join(self.record_chunks_dir, self._META_NAME)
+        dest = os.path.join(recovery_root, datetime.now().strftime("%Y%m%d_%H%M%S"))
+        try:
+            os.makedirs(dest, exist_ok=True)
+            for path in orphans + held + ([meta] if os.path.exists(meta) else []):
+                shutil.move(path, dest)
+            print(f"Unsaved recovered data kept in {dest}; recovery will be "
+                  "offered again at the next start.")
+        except Exception as e:
+            print(f"Could not move unsaved recovered data out of {self.record_chunks_dir} "
+                  f"({e}). Save it before recording, or a new recording may "
+                  "overwrite it.")
+
+    def _offer_recovery(self, folder):
+        """Offer to save the leftovers in `folder`. True when they are dealt
+        with (saved, declined, or none there) and have been deleted; False
+        when they are kept.
+
+        With no held runs the unfinished recording is saved as one file; with
+        held runs everything goes into one Excel workbook, a sheet per run.
+        """
+        orphans, held_dirs = self._leftovers(folder)
+        if not orphans and not held_dirs:
+            return True
         try:
             rate = self._settings_rate()
         except (TypeError, ValueError):
             print("Unsaved recordings were found from a previous session, but no "
                   "settings are loaded to read them with. They are kept; recovery "
                   "will be offered again at the next start.")
-            return
+            return False
 
         found = []
         if held_dirs:
@@ -3810,32 +3923,50 @@ class VoltageContinuousInput(QMainWindow):
             QMessageBox.Yes | QMessageBox.No
         )
         if reply == QMessageBox.Yes:
-            if held_dirs:
-                filepath, _ = QFileDialog.getSaveFileName(
-                    self, "Save Recovered Data", "", "Excel Files (*.xlsx)")
-                if filepath:
-                    sheets = [(f"Run {k}", self._merge_recording(
-                                  sorted(glob.glob(os.path.join(d, 'chunk_*.npz'))),
-                                  rate, None, *self._recovered_meta(d)))
-                              for k, d in enumerate(held_dirs, 1)]
-                    if orphans:
-                        sheets.append(("Unfinished Recording", self._merge_recording(
-                            orphans, rate, None,
-                            *self._recovered_meta(self.record_chunks_dir))))
-                    self._write_workbook(sheets, filepath)
-            else:
-                filepath, _ = QFileDialog.getSaveFileName(
-                    self, "Save Recovered Data", "",
-                    "CSV Files (*.csv);;Excel Files (*.xlsx)"
-                )
-                if filepath:
-                    data = self._merge_recording(
-                        orphans, rate, None, *self._recovered_meta(self.record_chunks_dir))
-                    if data is None:
-                        QMessageBox.warning(self, "No Data", "No recorded data found to save.")
-                    else:
-                        self._write_data_file(data, filepath, "The recovered recording")
-        # Whether saved or discarded, clean up
+            saved = False
+            try:
+                if held_dirs:
+                    filepath, _ = QFileDialog.getSaveFileName(
+                        self, "Save Recovered Data", "", "Excel Files (*.xlsx)")
+                    if filepath:
+                        sheets = [(f"Run {k}", self._merge_recording(
+                                      sorted(glob.glob(os.path.join(d, 'chunk_*.npz'))),
+                                      rate, None, *self._recovered_meta(d)))
+                                  for k, d in enumerate(held_dirs, 1)]
+                        if orphans:
+                            sheets.append(("Unfinished Recording", self._merge_recording(
+                                orphans, rate, None, *self._recovered_meta(folder))))
+                        saved = self._write_workbook(sheets, filepath)
+                else:
+                    filepath, _ = QFileDialog.getSaveFileName(
+                        self, "Save Recovered Data", "",
+                        "CSV Files (*.csv);;Excel Files (*.xlsx)"
+                    )
+                    if filepath:
+                        data = self._merge_recording(
+                            orphans, rate, None, *self._recovered_meta(folder))
+                        if data is None:
+                            QMessageBox.warning(self, "No Data", "No recorded data found to save.")
+                            saved = True     # nothing worth keeping
+                        else:
+                            saved = self._write_data_file(
+                                data, filepath, "The recovered recording")
+            except Exception as e:
+                # e.g. the chosen file is open in Excel
+                QMessageBox.critical(
+                    self, "Recovery Not Saved",
+                    f"The recovered data could not be written.\n\n{e}\n\n"
+                    "It has been kept, and recovery will be offered again at "
+                    "the next start.")
+                return False
+            if not saved:
+                QMessageBox.information(
+                    self, "Recovery Not Saved",
+                    "No file was chosen, so the recovered data has been kept.\n\n"
+                    "Recovery will be offered again at the next start.")
+                return False
+
+        # Saved, or the user chose No: delete it.
         for path in orphans:
             try:
                 os.remove(path)
@@ -3844,15 +3975,14 @@ class VoltageContinuousInput(QMainWindow):
         for d in held_dirs:
             shutil.rmtree(d, ignore_errors=True)
         try:
-            os.remove(os.path.join(self.record_chunks_dir, self._META_NAME))
+            os.remove(os.path.join(folder, self._META_NAME))
         except Exception:
             pass
         try:
-            os.rmdir(self.record_chunks_dir)
+            os.rmdir(folder)
         except Exception:
-            pass   # not empty or doesn't exist — fine
-        self.chunk_files = []
-        self.chunk_sample_counts = []
+            pass   # not empty or doesn't exist -- fine
+        return True
 
     # ------------------------------------------------------------------
     # Key binding support
@@ -4038,7 +4168,7 @@ class VoltageContinuousInput(QMainWindow):
 
         self.load_settings_action = QAction("Load Se&ttings…", self)
         self.load_settings_action.setStatusTip(
-            "Load a different channel-settings workbook")
+            "Open a settings workbook in Settings to review, then Save to make it active")
         self.load_settings_action.triggered.connect(self._menu_load_settings)
         file_menu.addAction(self.load_settings_action)
 
@@ -4058,6 +4188,24 @@ class VoltageContinuousInput(QMainWindow):
             "Reset the DAQ device, clearing any stuck task")
         self.reset_daq_action.triggered.connect(self.reset_device)
         edit_menu.addAction(self.reset_daq_action)
+
+        # ── Help: a plain "Help" entry beside Edit ───────────────────────
+        # An action straight on the bar rather than a menu, so one click
+        # opens the guide.
+        self.help_action = QAction("&Help", self)
+        self.help_action.setStatusTip(
+            "How the main window works: running, recording, held runs, "
+            "sessions, saving and troubleshooting")
+        self.help_action.triggered.connect(self.open_help)
+        bar.addAction(self.help_action)
+
+    # The guide is a Markdown file beside the program (DAQ_Settings.help_file_path).
+    HELP_FILE = "Multichannel_DAQ_help.md"
+
+    def open_help(self):
+        """Show the main-window guide. The window is kept, so it can stay open
+        beside the main window."""
+        show_markdown_help(self, self.HELP_FILE, "GioDAQ — Help")
 
     # The panel that owns these operations is rebuilt by refresh_ui(), so the
     # menu actions go through the main window and look it up when triggered
@@ -4117,6 +4265,16 @@ class VoltageContinuousInput(QMainWindow):
         if ps is not None:
             session = (ps.hold_runs_var.isChecked(), ps.autosave_var.isChecked(),
                        ps.autosave_path_entry.text())
+        # Static lines added by hand live only in the dialog, which is rebuilt
+        # below; hand them to the new one so they survive a settings save.
+        static_lines = []
+        old_apps = getattr(self, 'appsWidget', None)
+        old_sl = old_apps.app_dialog('static_lines') if old_apps is not None else None
+        if old_sl is not None and hasattr(old_sl, 'export_lines'):
+            try:
+                static_lines = old_sl.export_lines()
+            except Exception as e:
+                print(f"Static lines: could not carry lines over: {e}")
         for attr in ('channelSettingsWidget', 'plotSettingsWidget', 'outputSettingsWidget',
                      'graphDataWidget', 'graphTabs', 'logWidget', 'appsWidget'):
             old = getattr(self, attr, None)
@@ -4124,6 +4282,9 @@ class VoltageContinuousInput(QMainWindow):
                 old.setParent(None)
         self.create_widgets()
         self.setup_layout()
+        new_sl = self.appsWidget.app_dialog('static_lines')
+        if static_lines and new_sl is not None and hasattr(new_sl, 'adopt_lines'):
+            new_sl.adopt_lines(static_lines)
         if session is not None and session[0]:
             hold, autosave, path = session
             ps = self.plotSettingsWidget
@@ -4741,6 +4902,25 @@ class VoltageContinuousInput(QMainWindow):
         self.rpos[ch] = (p + m) % n
         self.rcount[ch] += m
 
+    def _seed_pretrigger(self, n_block):
+        """Put a requested pre-trigger history at the front of the recording.
+
+        Called with record_lock held, just before the first block of a
+        recording is appended. That block is already in the rings, so the
+        history is the `_pending_pretrigger` samples written before it.
+        """
+        pre = getattr(self, '_pending_pretrigger', 0)
+        if not pre:
+            return
+        self._pending_pretrigger = 0
+        n = min(pre, int(self.total_written))
+        for idx, buf in self.record_buffers.items():
+            if idx >= len(self.rings):
+                continue
+            k = min(n, self.rings[idx].size - n_block)
+            if k > 0:
+                buf.insert(0, self.rb_tail(idx, k + n_block)[:k].copy())
+
     def rb_tail(self, ch, w):
         b = self.rings[ch]; n = b.size; p = int(self.rpos[ch] % n)
         w = min(w, n)
@@ -4878,6 +5058,7 @@ class VoltageContinuousInput(QMainWindow):
                 # Append the plotted channels to the recording (thread-safe).
                 if self.is_recording:
                     with self.record_lock:
+                        self._seed_pretrigger(block.shape[1])
                         for idx, buf in self.record_buffers.items():
                             if idx < No_chans:
                                 buf.append(transformed[idx])
@@ -5104,7 +5285,7 @@ class VoltageContinuousInput(QMainWindow):
             self._dig_poll_timer = None
 
     def notify_digital_state(self, channel_str: str, state: bool):
-        """Called by CT / FF after every DO write so the View / Calibrate
+        """Called by apps after every DO write so the View / Calibrate
         windows stay live.
         channel_str is the bare channel string, e.g. 'port0/line0'."""
         if not hasattr(self, 'digital_states'):
@@ -5327,7 +5508,7 @@ class VoltageContinuousInput(QMainWindow):
             ch        = str(row['Channel'])
             direction = str(row.get('Direction', 'Input')).strip().lower()
             if direction == 'output':
-                # DO: use the cached state written by CT/FF
+                # DO: use the cached state written by apps
                 if ch in self.digital_states:
                     push(i, 1.0 if self.digital_states[ch] else 0.0)
                 # else leave label as last value (no stale overwrite)
@@ -5410,6 +5591,32 @@ class VoltageContinuousInput(QMainWindow):
         self._refresh_recording_length_controls()
         self._notify_cal_window_app_state()
 
+    def _recording_length_owner(self):
+        """APP_SPEC of the open app that decides how long a recording lasts
+        ('owns_recording_length'), or None."""
+        apps = getattr(self, 'appsWidget', None)
+        if apps is None:
+            return None
+        open_ids = apps.open_app_ids()
+        return next((spec for spec in app_registry.load_apps()
+                     if spec['id'] in open_ids
+                     and spec.get('owns_recording_length')), None)
+
+    def _recording_max_samples(self, rate):
+        """How many samples a recording keeps (the newest), or None for all.
+
+        Duration to Acquire normally caps it. While an app owns the recording
+        length, that field is greyed and its stopping event decides the
+        length instead, so nothing is trimmed: a long event keeps its start.
+        """
+        if self._recording_length_owner() is not None:
+            return None
+        try:
+            n = int(self.plotSettingsWidget.recording_duration_seconds() * rate)
+        except (ValueError, AttributeError):
+            return None
+        return n if n > 0 else None
+
     def _refresh_recording_length_controls(self):
         """Auto Stop and its duration — the one place they are decided.
 
@@ -5422,10 +5629,7 @@ class VoltageContinuousInput(QMainWindow):
         apps = getattr(self, 'appsWidget', None)
         if ps is None or apps is None:
             return
-        open_ids = apps.open_app_ids()
-        owner = next((spec for spec in app_registry.load_apps()
-                      if spec['id'] in open_ids
-                      and spec.get('owns_recording_length')), None)
+        owner = self._recording_length_owner()
         if owner is not None:
             ps.auto_stop_var.setChecked(False)
         enabled = owner is None and not getattr(self, 'is_recording', False)
@@ -5724,7 +5928,7 @@ class VoltageContinuousInput(QMainWindow):
                    and not runs_held)
         for action, status in (
                 (self.system_settings_action, "Edit channels, transducers and expert settings"),
-                (self.load_settings_action, "Load a different channel-settings workbook")):
+                (self.load_settings_action, "Open a settings workbook in Settings to review, then Save to make it active")):
             action.setEnabled(enabled)
             action.setToolTip(tip)
             action.setStatusTip(tip or status)
@@ -6048,10 +6252,7 @@ class VoltageContinuousInput(QMainWindow):
         if x_name not in ("Samples", "Run Duration"):
             match = combined_settings.index[combined_settings['Device Name'] == x_name]
             x_index = int(match[0]) if len(match) else None
-        try:
-            max_samples = int(ps.recording_duration_seconds() * self.sample_rate)
-        except ValueError:
-            max_samples = None
+        max_samples = self._recording_max_samples(self.sample_rate)
         x_range, y_ranges = self._run_axis_ranges
         if x_index is None:
             # Samples / Run Duration ranges describe the live window; a held
@@ -6245,6 +6446,9 @@ class VoltageContinuousInput(QMainWindow):
             'title': self._held_title or ps.title_label_entry.text().strip(),
             'x_name': ps.x_axis_selection.currentText(),
             'channels': checked,
+            # Calibrate's error offsets are session-only: kept here, never in
+            # the settings workbook.
+            'calibration': self._calibration_by_name(),
             'runs': [{
                 'dir': f"run_{k}",
                 'x_name': run.x_name,
@@ -6277,6 +6481,52 @@ class VoltageContinuousInput(QMainWindow):
             raise
         for run in self.held_runs:
             run.saved = True
+
+    @staticmethod
+    def _calibration_by_name():
+        """{input Device Name: error offset} for every calibrated input."""
+        out = {}
+        for _, row in default_settings.iterrows():
+            try:
+                err = float(row['Error'])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if err != 0.0:
+                out[str(row['Device Name'])] = err
+        return out
+
+    def _apply_calibration(self, errors):
+        """Apply {input Device Name: error offset} from a session to the
+        inputs of the same name. It replaces the current calibration: inputs
+        not named get an offset of 0."""
+        default_settings['Error'] = 0.0
+        if 'Error' in plot_options.columns:
+            plot_options.loc[plot_options.index.isin(default_settings.index), 'Error'] = 0.0
+        names = {str(row['Device Name']): i for i, row in default_settings.iterrows()}
+        applied, missing = 0, []
+        for name, err in errors.items():
+            i = names.get(str(name))
+            try:
+                err = float(err)
+            except (TypeError, ValueError):
+                i = None
+            if i is None:
+                missing.append(str(name))
+                continue
+            default_settings.loc[i, 'Error'] = err
+            # Inputs come first in plot_options, so the index is the same.
+            if 'Error' in plot_options.columns and i in plot_options.index:
+                plot_options.loc[i, 'Error'] = err
+            applied += 1
+        if len(default_settings):
+            self.calib_mx = default_settings['Mx'].to_numpy(dtype=np.float32)
+            self.calib_bias = (default_settings['b'].to_numpy(dtype=np.float32)
+                               - default_settings['Error'].to_numpy(dtype=np.float32))
+        if applied:
+            print(f"Session calibration: {applied} input offset(s) applied.")
+        if missing:
+            print("Session calibration: no input named "
+                  f"{', '.join(sorted(missing))} in these settings; offset(s) skipped.")
 
     @staticmethod
     def _extract_session(path, dest):
@@ -6383,6 +6633,7 @@ class VoltageContinuousInput(QMainWindow):
         ps.title_label_entry.setText(title)
         ps.hold_runs_var.setChecked(True)      # set, not clicked: no prompt
         self._held_title = title
+        self._apply_calibration(meta.get('calibration') or {})
 
         def as_range(r):
             return None if r is None else (float(r[0]), float(r[1]))
@@ -6482,7 +6733,7 @@ class VoltageContinuousInput(QMainWindow):
         self.load_action.setEnabled(True)
         self.reset_daq_action.setEnabled(not NO_DAQ)
         # View is always available. Calibrate opens whenever not recording; an
-        # open app that blocks calibration (CT, FF) only greys out Save inside
+        # open app that blocks calibration only greys out Save inside
         # it, via _notify_cal_window_app_state.
         self.channelSettingsWidget.refresh_calibrate_button()
         # Notify the Calibrate window of current app state (Save, DO toggles)
@@ -6537,7 +6788,15 @@ class VoltageContinuousInput(QMainWindow):
         except Exception:
             return True, 900.0
 
-    def start_recording(self):
+    def start_recording(self, pre_samples=0):
+        """Start recording the plotted channels.
+
+        `pre_samples` > 0 also keeps up to that many samples from before this
+        moment (as many as the live buffer holds). The acquisition thread adds
+        them in the same locked step as the first recorded block, so the
+        history ends exactly where the recording starts, with no gap or
+        repeated block.
+        """
         if (self.hold_runs_on() and self._rerun_index is not None
                 and not self._rerun_confirmed):
             n = self._rerun_index + 1
@@ -6557,6 +6816,10 @@ class VoltageContinuousInput(QMainWindow):
         # acquiring, so this set holds for the whole recording.
         with self.record_lock:
             self.record_buffers = {idx: [] for idx in self._recorded_ring_indices()}
+            self._pending_pretrigger = max(0, int(pre_samples or 0))
+        # An autosave path is only ever meant for the recording it was set
+        # during, so one left from before this recording is stale.
+        self._pending_autosave_path = None
         self.chunk_files = []
         self.chunk_sample_counts = []
         self.chunk_counter = 0
@@ -6665,13 +6928,8 @@ class VoltageContinuousInput(QMainWindow):
     def _trim_chunks(self):
         """Remove oldest chunk files so total stored duration <= recording_duration.
            Always keeps at least 2 chunks as a safety net."""
-        try:
-            recording_duration = self.plotSettingsWidget.recording_duration_seconds()
-            max_samples = int(recording_duration * self.sample_rate)
-        except (ValueError, AttributeError):
-            return
-
-        if max_samples <= 0:
+        max_samples = self._recording_max_samples(self.sample_rate)
+        if not max_samples:
             return
 
         min_chunks = 2
@@ -6855,10 +7113,7 @@ class VoltageContinuousInput(QMainWindow):
     def _merge_and_save(self, filepath):
         """Merge the current recording's chunk files into one saved data file."""
         rate = self._settings_rate()
-        try:
-            max_samples = int(self.plotSettingsWidget.recording_duration_seconds() * rate)
-        except (ValueError, AttributeError):
-            max_samples = None
+        max_samples = self._recording_max_samples(rate)
         data = self._merge_recording(self.chunk_files, rate, max_samples,
                                      self.selected_x_axis, self.axes_plotting)
         if data is None:

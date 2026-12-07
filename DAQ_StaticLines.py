@@ -10,7 +10,7 @@ if __name__ == "__main__":
 
 import pyqtgraph as pg
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QGridLayout,
                              QLabel, QLineEdit, QComboBox, QPushButton,
                              QWidget, QMessageBox)
@@ -133,6 +133,77 @@ class StaticLineDialog(QDialog):
         r = self.load_saved_lines()
         if r['added']:
             print(f"Static lines: loaded {r['added']} saved line(s).")
+        self._connect_redraws()
+
+    # ------------------------------------------------------------------
+    # Keeping lines on the plot
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _line_key(d):
+        """Identity of a line for de-duplication: same axis, equation and
+        unit. The equation alone (Y=80) would merge 80 psi with 80 gpm."""
+        return (d.get("axis"), d.get("eq_str"), d.get("unit"))
+
+    def _connect_redraws(self):
+        """Redraw when the plot changes under the lines: the graph was cleared
+        (Clear Data, Refresh Graph, File -> Load, a new Run), or the X axis
+        changed, which decides which X lines draw. Deferred one event-loop
+        pass, so whatever cleared or rebuilt the plot has finished first."""
+        gw = self.graph_widget
+        try:
+            gw.cleared.connect(self._schedule_redraw)
+        except Exception:
+            pass
+        try:
+            gw.parent.plotSettingsWidget.x_axis_selection.currentTextChanged                 .connect(self._schedule_redraw)
+        except Exception:
+            pass
+
+    def _schedule_redraw(self, *_):
+        if not getattr(self, '_redraw_pending', False):
+            self._redraw_pending = True
+            QTimer.singleShot(0, self._do_scheduled_redraw)
+
+    def _do_scheduled_redraw(self):
+        self._redraw_pending = False
+        if self._line_defs:
+            try:
+                self.reapply_lines()
+            except Exception as e:
+                print(f"Static lines: could not redraw: {e}")
+
+    def export_lines(self):
+        """The line definitions, detached from the plot, for handing to the
+        dialog that replaces this one on a settings reload."""
+        self._clear_live_items()
+        return [dict(d) for d in self._line_defs]
+
+    def adopt_lines(self, defs):
+        """Take over lines from a previous dialog (settings reload), so lines
+        added by hand survive it. Lines already here (the saved ones, imported
+        again) are skipped; each group keeps its rows together."""
+        existing = {self._line_key(d) for d in self._line_defs}
+        groups = {}
+        dropped = 0
+        for d in defs:
+            if self._line_key(d) in existing:
+                continue
+            old_g = d.get("group")
+            if old_g not in groups:
+                if len({x.get("group") for x in self._line_defs}) >= _MAX_LINES:
+                    dropped += 1
+                    continue
+                groups[old_g] = self._next_group()
+            nd = {k: v for k, v in d.items() if not k.startswith("_")}
+            nd["group"] = groups[old_g]
+            self._build_item(nd)
+            self._line_defs.append(nd)
+            existing.add(self._line_key(nd))
+        if dropped:
+            print(f"Static lines: {dropped} line(s) not kept (10-row limit).")
+        self._sync_added_lines()
+        self._refresh_list()
 
     # ------------------------------------------------------------------
     # UI
@@ -621,7 +692,7 @@ class StaticLineDialog(QDialog):
         if not presets:
             return result
 
-        existing = {d.get("eq_str") for d in self._line_defs}
+        existing = {self._line_key(d) for d in self._line_defs}
         for p in presets:
             if len({d.get("group") for d in self._line_defs}) >= _MAX_LINES:
                 result['capped'] = True
@@ -631,7 +702,7 @@ class StaticLineDialog(QDialog):
                 result['skipped'].append(p.get("Label") or p.get("Value") or "?")
                 continue
             for defn in defns:
-                if defn["eq_str"] in existing:
+                if self._line_key(defn) in existing:
                     continue   # already imported
                 # Import every parseable line. _build_item draws it now if its
                 # unit is on the plot; otherwise it stays stored and draws on a
@@ -639,7 +710,7 @@ class StaticLineDialog(QDialog):
                 if self._build_item(defn) is None:
                     result['pending'] += 1
                 self._line_defs.append(defn)
-                existing.add(defn["eq_str"])
+                existing.add(self._line_key(defn))
                 result['added'] += 1
         self._sync_added_lines()
         self._refresh_list()
@@ -683,6 +754,8 @@ class StaticLineDialog(QDialog):
             v2_w, op2_w = self.x_entry2, self.x_op2
         else:
             unit = self.yaxis_combo.currentText()
+            if not unit or unit.startswith("("):
+                unit = "—"          # no units in Settings: draw on the main axis
             v1_w, op1_w = self.eq_entry,  self.y_op
             v2_w, op2_w = self.eq_entry2, self.y_op2
 

@@ -27,8 +27,8 @@ Plugin apps
   Layout -- one subfolder per app, its entry file named after the folder:
 
       Plugins/
-          DAQ_FlowFailure/
-              DAQ_FlowFailure.py     must define APP_SPEC
+          DAQ_MyApp/
+              DAQ_MyApp.py           must define APP_SPEC
               helpers.py             optional; import with `from . import helpers`
 
   Loose files directly in Plugins are ignored. A subfolder without its entry
@@ -36,7 +36,7 @@ Plugin apps
 
   Each folder is loaded as its own package under a unique internal name, so
   two plugins can both have a helpers.py, and a copy of an app
-  (DAQ_FlowFailure2/DAQ_FlowFailure2.py) can be loaded alongside the
+  (DAQ_MyApp2/DAQ_MyApp2.py) can be loaded alongside the
   original. An __init__.py in the folder is not used.
 
   A plugin can import anything bundled into the executable -- the DAQ_*
@@ -71,6 +71,8 @@ show_by_default       bool  ticked in Settings -> Apps bar on a fresh install
                             (for a plugin: when it is added)
 requires_daq_hw       bool  greyed out when no DAQ device is present
 requires_daq_stopped  bool  greyed out while acquisition is running
+requires_ao_channels  bool  refuses to open, saying why and offering Settings,
+                            when no output (AO) channel is selected in Settings
 blocks_calibration    bool  disables Save Calibration in the Calibrate window
 blocks_digital_output bool  disables the manual On/Off toggles on digital
                             output rows on the digital outputs in the Calibrate 
@@ -151,6 +153,7 @@ def _defaults(spec, module):
     spec.setdefault('show_by_default', True)
     spec.setdefault('requires_daq_hw', False)
     spec.setdefault('requires_daq_stopped', False)
+    spec.setdefault('requires_ao_channels', False)
     spec.setdefault('blocks_calibration', False)
     # An app that claims the digital bus, or that already blocks calibration,
     # blocks manual digital output by default — so this needed no edits to the

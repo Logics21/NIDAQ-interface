@@ -4,8 +4,7 @@ DAQ_AppBase.py
 --------------
 Shared foundation for apps that drive analog output and run a test worker.
 
-Extracted from DAQ_FlowFailure and DAQ_ProportionalSweep, which had grown
-copies of the same helpers. The point is not line count — for two apps it is
+Extracted from apps that had grown copies of the same helpers. The point is not line count — for two apps it is
 roughly break-even — it is that a copy can silently drift from its original.
 That already happened once: one app called a misspelled main-window method and,
 because the call was guarded by hasattr, it failed silently and no AO value ever

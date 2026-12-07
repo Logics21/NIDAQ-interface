@@ -47,7 +47,7 @@ from PyQt5.QtWidgets import (
    QApplication, QWidget, QMainWindow, QVBoxLayout, QHBoxLayout, QGridLayout,
    QLabel, QComboBox, QLineEdit, QCheckBox, QPushButton, QTabWidget,
    QGroupBox, QMessageBox, QSpinBox, QScrollArea, QDialog, QDialogButtonBox,
-   QFileDialog, QTableWidget, QTableWidgetItem,
+   QFileDialog, QTableWidget, QTableWidgetItem, QTextBrowser,
 )
 
 import os
@@ -64,6 +64,25 @@ def _get_settings_path():
    else:
        base = os.getcwd()
    return os.path.join(base, 'default_settings.xlsx')
+
+
+def backup_settings_file(path):
+   """Copy the settings workbook at `path` to '<name>_backup.xlsx' beside it,
+   just before it is overwritten, so the previous configuration can be got
+   back. One backup is kept: each overwrite replaces it. Returns the backup's
+   path, or None when there was nothing to back up or the copy failed (which
+   is logged but never stops the save)."""
+   if not os.path.isfile(path):
+       return None
+   root, ext = os.path.splitext(path)
+   backup = f"{root}_backup{ext}"
+   try:
+       import shutil
+       shutil.copyfile(path, backup)
+       return backup
+   except Exception as e:
+       print(f"Could not back up {os.path.basename(path)} ({e}).")
+       return None
 
 
 # ---------------------------------------------------------------------------
@@ -1361,6 +1380,109 @@ class ChannelComboBox(QComboBox):
         super().showPopup()
 
 
+# ---------------------------------------------------------------------------
+# Help window — shows a Markdown guide (the ? buttons in Settings and the
+# main window)
+# ---------------------------------------------------------------------------
+
+def help_file_path(filename):
+   """Where a help guide lives: beside the .exe in a build (Wrap_Executable.bat
+   copies the guides there), beside this module when run from source."""
+   if getattr(sys, 'frozen', False):
+       base = os.path.dirname(sys.executable)
+   else:
+       base = os.path.dirname(os.path.abspath(__file__))
+   return os.path.join(base, filename)
+
+
+class MarkdownHelpWindow(QDialog):
+   """A non-modal window showing a Markdown guide, able to open at a heading.
+
+   The guides' Contents links ('#input-channels') are resolved here, because
+   Qt's Markdown gives headings no anchors of their own.
+   """
+
+   def __init__(self, parent, title):
+       super().__init__(parent)
+       self.setWindowTitle(title)
+       self.resize(820, 860)
+       lay = QVBoxLayout(self)
+       self.view = QTextBrowser()
+       self.view.setOpenLinks(False)
+       self.view.anchorClicked.connect(self._on_link)
+       lay.addWidget(self.view)
+       row = QHBoxLayout()
+       row.addStretch(1)
+       close = QPushButton("Close")
+       close.clicked.connect(self.hide)
+       row.addWidget(close)
+       lay.addLayout(row)
+
+   def show_file(self, path, heading=None):
+       """(Re)load the guide at `path` — so edits to it show without a restart
+       — bring the window up, and scroll to `heading` if given."""
+       try:
+           with open(path, encoding="utf-8") as f:
+               text = f.read()
+       except OSError:
+           text = (f"# {self.windowTitle()}\n\n*The guide was not found at:*"
+                   f"\n\n`{path}`\n")
+       self.view.setMarkdown(text)
+       self.show()
+       self.raise_()
+       self.activateWindow()
+       if heading:
+           # Once the window is laid out, or the position is lost.
+           QTimer.singleShot(0, lambda: self.scroll_to(heading=heading))
+
+   @staticmethod
+   def slug(heading):
+       """GitHub-style anchor for a heading: 'Units: green, red' ->
+       'units-green-red'."""
+       s = re.sub(r"[^\w\s-]", "", heading.strip().lower())
+       return re.sub(r"\s+", "-", s)
+
+   def _on_link(self, url):
+       text = url.toString()
+       if text.startswith("#"):
+           self.scroll_to(slug=text[1:])
+           return
+       if not url.scheme() or url.isLocalFile():
+           # A link to a sibling guide ('DAQ_settings_help.md') opens here.
+           name = url.toLocalFile() or text
+           path = name if os.path.isabs(name) else help_file_path(name)
+           if path.lower().endswith(".md") and os.path.isfile(path):
+               self.show_file(path)
+               return
+       import webbrowser
+       webbrowser.open(text)
+
+   def scroll_to(self, heading=None, slug=None):
+       """Put the heading whose text is `heading`, or whose anchor is `slug`,
+       at the top. Unmatched leaves the view where it is."""
+       doc = self.view.document()
+       block = doc.begin()
+       while block.isValid():
+           if block.blockFormat().headingLevel() > 0:
+               text = block.text().strip()
+               if text == heading or (slug and self.slug(text) == slug):
+                   top = doc.documentLayout().blockBoundingRect(block).top()
+                   self.view.verticalScrollBar().setValue(int(top))
+                   return
+           block = block.next()
+
+
+def show_markdown_help(parent, filename, title, heading=None):
+   """Open (or bring back) `parent`'s help window on the guide `filename`,
+   scrolled to `heading`. One window per parent, kept between uses."""
+   win = getattr(parent, "_markdown_help_win", None)
+   if win is None:
+       win = MarkdownHelpWindow(parent, title)
+       parent._markdown_help_win = win
+   win.show_file(help_file_path(filename), heading)
+   return win
+
+
 class DAQSettingsWidget(QGroupBox):
 
    settings_saved = pyqtSignal()   # emitted after a successful save
@@ -1450,11 +1572,17 @@ class DAQSettingsWidget(QGroupBox):
        self.save_btn  = QPushButton("Save Settings")
        self.save_as_btn = QPushButton("Save As…")
        self.close_btn = QPushButton("Close")
+       self.help_btn  = QPushButton("?")
+       self.help_btn.setFixedWidth(28)
+       self.help_btn.setToolTip("Help for this window: every tab and field, "
+                                "what Save checks, and troubleshooting.\n"
+                                "Opens at the section for the tab you are on.")
        btn_row.addStretch()
        btn_row.addWidget(self.load_btn)
        btn_row.addWidget(self.save_btn)
        btn_row.addWidget(self.save_as_btn)
        btn_row.addWidget(self.close_btn)
+       btn_row.addWidget(self.help_btn)
        root.addLayout(btn_row)
 
        # ── Signals ───────────────────────────────────────────────────
@@ -1462,6 +1590,7 @@ class DAQSettingsWidget(QGroupBox):
        self.save_btn.clicked.connect(self.save_settings)
        self.save_as_btn.clicked.connect(self.save_settings_as)
        self.close_btn.clicked.connect(self.close_window)
+       self.help_btn.clicked.connect(self._open_help)
 
        # ── Initial build ─────────────────────────────────────────────
        self.update_channels()
@@ -2928,6 +3057,7 @@ class DAQSettingsWidget(QGroupBox):
 
    def _build_app_settings_tab(self):
        sub = QTabWidget()
+       self._app_sub_tabs = sub      # Help opens at the shown sub-tab's section
 
        # ---- Sub-tab 1: App Bar ----
        ab_tab = QWidget()
@@ -3156,6 +3286,10 @@ class DAQSettingsWidget(QGroupBox):
            "work stops the save until it is fixed. Saved with this workbook.")
        hint.setWordWrap(True)
        outer.addWidget(hint)
+       # The two tables sit side by side and take the tab's full height, so
+       # long lists show many rows at once.
+       tables = QHBoxLayout()
+       outer.addLayout(tables, 1)
 
        def section(title, tip, headers, example):
            grp = QGroupBox(title)
@@ -3168,7 +3302,7 @@ class DAQSettingsWidget(QGroupBox):
            tbl.horizontalHeader().setStretchLastSection(True)
            tbl.verticalHeader().setVisible(False)
            tbl.setToolTip(f"{tip}\n\nExample: {example}")
-           v.addWidget(tbl)
+           v.addWidget(tbl, 1)
            row = QHBoxLayout()
            add = QPushButton("Add row")
            add.clicked.connect(lambda: tbl.insertRow(tbl.rowCount()))
@@ -3179,13 +3313,13 @@ class DAQSettingsWidget(QGroupBox):
            row.addWidget(rem)
            row.addStretch(1)
            v.addLayout(row)
-           outer.addWidget(grp)
+           tables.addWidget(grp, 1)
            return tbl
 
        self._unit_custom_tbl = section(
            "Custom units",
            "New units, accepted anywhere a unit is typed (Scaled Units, custom "
-           "channels) and usable in the lists below. Written as name = "
+           "channels) and usable in the conversion lists. Written as name = "
            "definition, in pint's notation.",
            ["Definition"], "cfm = foot^3 / minute")
        self._unit_group_tbl = section(
@@ -5103,13 +5237,16 @@ class DAQSettingsWidget(QGroupBox):
                           "This file is not a valid settings file.")
        return True, "OK"
 
-   def load_settings_file(self):
-       """Let the user pick a settings .xlsx, validate it, and load it into the
-       editor. The user then reviews and clicks 'Save Settings' to make it the
-       active configuration."""
-       path, _ = QFileDialog.getOpenFileName(
-           self, "Load Settings File", "",
-           "Excel settings files (*.xlsx *.xls);;All files (*)")
+   def load_settings_file(self, path=None):
+       """Let the user pick a settings .xlsx (or take `path`), validate it, and
+       load it into the editor. The user then reviews and clicks 'Save
+       Settings' to make it the active configuration. The main window's
+       File > Load Settings opens Settings and calls this with its file, so
+       both ways of loading behave the same."""
+       if not path:
+           path, _ = QFileDialog.getOpenFileName(
+               self, "Load Settings File", "",
+               "Excel settings files (*.xlsx *.xls);;All files (*)")
        if not path:
            return
 
@@ -6249,6 +6386,9 @@ class DAQSettingsWidget(QGroupBox):
        except Exception:
            is_default = (path is None)
        try:
+           if is_default:
+               # Keep the configuration being replaced as default_settings_backup.xlsx.
+               backup_settings_file(dest)
            with pd.ExcelWriter(dest) as writer:
                pd.DataFrame(data_in,     columns=fieldnames_in ).to_excel(writer, sheet_name="input_settings",         index=False)
                pd.DataFrame(data_out,    columns=fieldnames_out).to_excel(writer, sheet_name="output_settings",         index=False)
@@ -6485,6 +6625,29 @@ class DAQSettingsWidget(QGroupBox):
    def get_key_bindings(self):
        """Return a copy of the current key-binding dict (action -> key string)."""
        return dict(self._key_bindings)
+
+   # ------------------------------------------------------------------
+   # Help
+   # ------------------------------------------------------------------
+
+   # The guide is a Markdown file beside the program (see help_file_path), so
+   # its wording can change without touching code.
+   HELP_FILE = "DAQ_settings_help.md"
+
+   def _help_section(self):
+       """Heading of the guide section for the tab being shown. App Settings
+       goes to its shown sub-tab, whose headings match the sub-tab names."""
+       tab = self.tabs.tabText(self.tabs.currentIndex())
+       sub = getattr(self, "_app_sub_tabs", None)
+       if tab == "App Settings" and sub is not None:
+           return sub.tabText(sub.currentIndex())
+       return tab
+
+   def _open_help(self):
+       """Show the guide, scrolled to the current tab's section. The window
+       is kept, so it can stay open beside Settings."""
+       show_markdown_help(self, self.HELP_FILE, "DAQ Settings — Help",
+                          self._help_section())
 
    # ------------------------------------------------------------------
    # Close

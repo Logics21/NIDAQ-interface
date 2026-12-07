@@ -1,5 +1,6 @@
 
 import sys
+import math
 import threading
 import warnings
 import numpy as np
@@ -123,6 +124,9 @@ class _ChannelState:
        self.sweep_f2        = "100"     # end frequency (Hz)
        self.sweep_time      = "1.0"     # seconds for one F1→F2 pass
        self.sweep_mode      = "Repeat"  # Repeat | Up-Down | Once
+       # "Once" only: the F1->F2 pass has played, so this channel now holds a
+       # steady F2. Cleared whenever the user starts the channel.
+       self.sweep_holding   = False
        self.is_running      = False    # True while this channel is active
 
 
@@ -149,8 +153,8 @@ class FunctionGeneratorDialog(QDialog):
 
    # Sweep behaviour modes. The "(stop)" variants generate a single pass from
    # a FINITE task and then stop themselves; the others regenerate until Stop
-   # is pressed. Plain "Once" is the pre-stop approximation of stopping: it
-   # sweeps then holds at F2, because a regenerating buffer had no way to end.
+   # is pressed. Plain "Once" sweeps then holds at F2 until Stop: after the
+   # pass, _arm_once_hold switches the channel to a steady F2 buffer.
    _SWEEP_MODES      = ("Repeat", "Up-Down", "Once", "Up-Down (stop)", "Once (stop)")
    _SWEEP_STOP_MODES = ("Up-Down (stop)", "Once (stop)")
 
@@ -383,12 +387,13 @@ class FunctionGeneratorDialog(QDialog):
            "  Up-Down:  F1→F2→F1 continuously (no snap-back).\n"
            "  Once:     sweep F1→F2 then hold, oscillating at F2.\n"
            "\n"
-           "Run-once — generates a single pass, then stops and drops to 0:\n"
+           "Run-once — generates a single pass, then stops and drops to 0\n"
+           "(or the channel's nearest limit if 0 is outside its range):\n"
            "  Up-Down (stop): one F1→F2→F1 pass.\n"
            "  Once (stop):    one F1→F2 pass.\n"
            "\n"
            "With several channels started together the pass is set by the\n"
-           "\"(stop)\" channel, and every channel on that device stops with it."
+           "\"(stop)\" channel, and every running channel stops with it."
        )
        sweep_grid.addWidget(self.sweep_mode_combo, 1, 4)
        self._sweep_widget.setVisible(False)
@@ -596,11 +601,12 @@ class FunctionGeneratorDialog(QDialog):
            return 0.0, 5.0
 
    def _dc_channel_limits(self, ch_idx=None):
-       """(low, high) for the DC slider, in the channel's own unit: 0 up to the
-       channel's Max (raised to Min if that channel cannot reach 0)."""
+       """(low, high) for the DC slider and the DC/offset field, in the
+       channel's own unit: the channel's Min to its Max, so a bipolar
+       (e.g. ±10 V) channel can be set negative."""
        idx = self._current_ch if ch_idx is None else ch_idx
        mn, mx = self._chan_limits(idx)
-       lo = max(0.0, mn)
+       lo = mn
        hi = mx
        if hi <= lo:
            hi = lo + 5.0
@@ -693,17 +699,29 @@ class FunctionGeneratorDialog(QDialog):
        """Sweep checkbox toggled — re-evaluate the frequency/sweep visibility."""
        self.on_waveform_select(self.waveform_type_var.currentText())
 
+   def _time_points(self, waveform_type, state):
+       """The points of a waveform whose X is time (ms), else None: the
+       built-in Custom in 'time' mode, or a saved point list (Settings -> FG
+       Custom Functions) whose X Unit is time. Their span is the period."""
+       if waveform_type == "Custom":
+           if getattr(state, 'custom_x_unit', 'cycle') == "time":
+               return state.custom_points or []
+           return None
+       spec = getattr(self, "_custom_funcs", {}).get(waveform_type)
+       if (spec and spec.get("kind") == "waveform"
+               and str(spec.get("x_unit", "")).lower().startswith("time")):
+           return spec.get("points") or []
+       return None
+
    def _sync_custom_freq_field(self):
        """For a Custom waveform in 'time (ms)' units the base cycle period is
        set by the points, so the Frequency field is locked (showing the derived
        base rate). The Multiplier stays active so the user can speed the cycle
        up (x1/x10/...) for testing."""
        s = self._ch_states[self._current_ch]
-       is_time_custom = (self.waveform_type_var.currentText() == "Custom"
-                         and getattr(s, 'custom_x_unit', 'cycle') == "time")
-       if is_time_custom:
-           pts = s.custom_points
-           if pts and len(pts) >= 2:
+       pts = self._time_points(self.waveform_type_var.currentText(), s)
+       if pts is not None:
+           if len(pts) >= 2:
                xsp = [float(p[0]) for p in pts]
                span_ms = max(xsp) - min(xsp)
                if span_ms > 0:
@@ -742,7 +760,11 @@ class FunctionGeneratorDialog(QDialog):
            # If this channel is already generating, apply the new shape now.
            if s.is_running:
                try:
+                   # Every other path tears the live task down first; without
+                   # it the new task finds the channels reserved.
+                   self._teardown_task(zero_outputs=False)
                    self._rebuild_task()
+                   self._update_all_radio_labels()
                except Exception as e:
                    print(f"Custom waveform apply failed: {e}")
 
@@ -753,6 +775,12 @@ class FunctionGeneratorDialog(QDialog):
            period_samples = max(int(round(ao_sample_rate / max(freq, 1e-6))), 1)
            n_periods = max(1, int(np.ceil(2048 / period_samples)))
            buf_len = min(period_samples * n_periods, 200_000)
+           # Generate at the frequency the buffer can actually hold: a whole
+           # number of samples per period. At the requested frequency the
+           # buffer would end mid-cycle and jump in phase every time it
+           # repeats (100 Hz at 1024 S/s: 200.2 cycles in 2050 samples).
+           if period_samples * n_periods <= 200_000:
+               freq = ao_sample_rate / period_samples
        else:
            # DC (or freq 0) — a constant needs no long buffer. Keeping it short
            # (~50 ms) means start/stop is responsive instead of lagging a full
@@ -950,6 +978,7 @@ class FunctionGeneratorDialog(QDialog):
        self._save_ui_to_channel(self._current_ch)
        for i in range(len(self._ch_states)):
            self._ch_states[i].is_running = True   # mark all; task built once below
+           self._ch_states[i].sweep_holding = False
        self._rebuild_task()
        self._refresh_ui_buttons()
        self._update_all_radio_labels()
@@ -973,12 +1002,15 @@ class FunctionGeneratorDialog(QDialog):
        was_any_running = any(s.is_running for s in self._ch_states)
 
        self._ch_states[ch_idx].is_running = active
+       if active:
+           self._ch_states[ch_idx].sweep_holding = False
 
        self._teardown_task(zero_outputs=not active)
        self._rebuild_task()
 
        self._refresh_ui_buttons()
-       self._update_radio_label(ch_idx, active)
+       # From the result: a failed start rolls is_running back.
+       self._update_radio_label(ch_idx, self._ch_states[ch_idx].is_running)
 
        now_any_running = any(s.is_running for s in self._ch_states)
        if not was_any_running and now_any_running:
@@ -1097,7 +1129,12 @@ class FunctionGeneratorDialog(QDialog):
        self._ao_writer = None
 
    def _teardown_task(self, zero_outputs: bool = True):
-       """Stop and close every per-device AO task, optionally writing 0 first."""
+       """Stop and close every per-device AO task, optionally setting each
+       output to its rest level (0, or the nearest channel limit) first."""
+       once = getattr(self, '_once_timer', None)
+       if once is not None:
+           once.stop()
+           self._once_timer = None
        # Stop the software-timed write timer
        if self._sw_timer is not None:
            try:
@@ -1125,16 +1162,20 @@ class FunctionGeneratorDialog(QDialog):
                for idx in active_snapshot:
                    by_dev.setdefault(self._chan_device(idx), []).append(idx)
                for dev, idxs in by_dev.items():
+                   # 0 where the channel can reach it, else its nearest
+                   # limit (4 on a 4-20 mA output): a 0 outside Min/Max is
+                   # refused and would leave the output where it was.
+                   rest = [self._rest_level(idx) for idx in idxs]
                    try:
                        with nidaqmx.Task() as zt:
                            self._add_ao_chans(zt, idxs)
                            if len(idxs) == 1:
-                               AnalogSingleChannelWriter(zt.out_stream).write_one_sample(0.0)
+                               AnalogSingleChannelWriter(zt.out_stream).write_one_sample(rest[0])
                            else:
-                               zeros = np.zeros(len(idxs), dtype=np.float64)
-                               AnalogMultiChannelWriter(zt.out_stream).write_one_sample(zeros)
-                       for idx in idxs:
-                           self._publish_value(idx, 0.0)
+                               AnalogMultiChannelWriter(zt.out_stream).write_one_sample(
+                                   np.asarray(rest, dtype=np.float64))
+                       for idx, v in zip(idxs, rest):
+                           self._publish_value(idx, v)
                    except Exception as e:
                        print(f"Function generator: could not zero outputs on {dev}: {e}")
                        for idx in idxs:
@@ -1156,6 +1197,12 @@ class FunctionGeneratorDialog(QDialog):
            with self._burst_lock:
                self._burst_pending = 0
            self._active_indices = []
+
+   def _rest_level(self, idx):
+       """The level a stopped output is set to: 0 clipped into Min..Max."""
+       mn, mx = self._chan_limits(idx)
+       lo, hi = min(mn, mx), max(mn, mx)
+       return float(min(max(0.0, lo), hi))
 
    def _channel_stops(self, state):
        """True if this channel's sweep mode asks for a single pass."""
@@ -1202,6 +1249,8 @@ class FunctionGeneratorDialog(QDialog):
 
        # Build per-channel waveforms (may have different lengths — pad to match)
        raw_waveforms = []
+       once_passes = []      # pass times of "Once" sweeps still to play
+       periods = []          # each buffer's repeat unit in samples
        for idx in active:
            s = self._ch_states[idx]
            try:
@@ -1215,9 +1264,10 @@ class FunctionGeneratorDialog(QDialog):
                # Custom waveform in "time (ms)" mode: the entered points define
                # the cycle DURATION directly, so derive the repeat rate from
                # their span and ignore the Frequency field.
-               if wt == "Custom" and getattr(s, 'custom_x_unit', 'cycle') == "time" \
-                       and s.custom_points and len(s.custom_points) >= 2:
-                   xspan = [float(p[0]) for p in s.custom_points]
+               # Also a saved point list whose X Unit is time.
+               tpts = self._time_points(wt, s)
+               if tpts and len(tpts) >= 2:
+                   xspan = [float(p[0]) for p in tpts]
                    span_ms = max(xspan) - min(xspan)
                    if span_ms > 0:
                        freq = (1000.0 / span_ms) * (s.multiplier or 1)
@@ -1233,13 +1283,25 @@ class FunctionGeneratorDialog(QDialog):
                    stime = float(s.sweep_time)
                except (TypeError, ValueError):
                    f1, f2, stime = 1.0, 100.0, 1.0
+               if s.sweep_mode == "Once" and getattr(s, 'sweep_holding', False):
+                   # Pass already played: a plain periodic F2 that can repeat
+                   # for ever, instead of a buffer that loops back to F1.
+                   wv = self._build_waveform(wt, max(f2, 1e-6), amplitude, dc_offset,
+                                             mn, mx, ao_sample_rate, duty_cycle)
+                   raw_waveforms.append(wv)
+                   periods.append(self._period_of(wt, max(f2, 1e-6), ao_sample_rate, wv))
+                   continue
+               if s.sweep_mode == "Once":
+                   once_passes.append(max(stime, 1e-3))
                wv = self._build_sweep_waveform(
                    wt, f1, f2, stime, bool(s.sweep_log), s.sweep_mode,
                    amplitude, dc_offset, mn, mx, ao_sample_rate, duty_cycle)
+               periods.append(len(wv))          # one pass is the repeat unit
            else:
                wv = self._build_waveform(wt, freq, amplitude, dc_offset,
                                          mn, mx, ao_sample_rate, duty_cycle,
                                          custom_points=s.custom_points)
+               periods.append(self._period_of(wt, freq, ao_sample_rate, wv))
            raw_waveforms.append(wv)
 
        # All channels must share the same buffer length in a single task.
@@ -1253,7 +1315,7 @@ class FunctionGeneratorDialog(QDialog):
            max_len = max(len(w) for w, idx in zip(raw_waveforms, active)
                          if self._channel_stops(self._ch_states[idx]))
        else:
-           max_len = max(len(w) for w in raw_waveforms)
+           max_len = self._shared_buffer_len(raw_waveforms, periods)
        padded = []
        for wv in raw_waveforms:
            if len(wv) == max_len:
@@ -1279,6 +1341,7 @@ class FunctionGeneratorDialog(QDialog):
        if hw_timed:
            try:
                self._rebuild_hw(active, padded, ao_sample_rate, max_len)
+               self._arm_once_hold(once_passes)
                return
            except _HwTimingUnavailable as e:
                # The capability query passed but the driver refused. Fall
@@ -1286,6 +1349,73 @@ class FunctionGeneratorDialog(QDialog):
                print(f"Function generator: hardware-timed AO unavailable "
                      f"({e}); falling back to software-timed.")
        self._rebuild_sw(active, padded, ao_sample_rate)
+       self._arm_once_hold(once_passes)
+
+   _SHARED_BUF_MAX = 2_000_000    # samples per channel in one shared buffer
+
+   @staticmethod
+   def _period_of(waveform_type, freq, sample_rate, wv):
+       """Samples after which `wv` repeats exactly: 1 for a constant, the
+       rounded period for a periodic buffer (see _build_waveform), else its
+       whole length (no shorter repeat, e.g. a period cut at 200 000)."""
+       if len(wv) <= 1 or float(np.ptp(wv)) == 0.0:
+           return 1
+       if waveform_type == "DC" or freq <= 0.0:
+           return len(wv)
+       p = max(int(round(sample_rate / max(freq, 1e-6))), 1)
+       if p * max(1, int(np.ceil(2048 / p))) > 200_000:
+           return len(wv)
+       return p
+
+   def _shared_buffer_len(self, waveforms, periods):
+       """Buffer length for a continuous run of several channels.
+
+       Each buffer repeats every `periods[i]` samples, so any length that is a
+       multiple of all of them (their least common multiple, rounded up to at
+       least the longest buffer) lets every channel repeat seamlessly. If that
+       would be too large, the longest buffer is used and some channels may
+       show a small step each time the shared buffer repeats; the Log says so.
+       """
+       longest = max(len(w) for w in waveforms)
+       n = 1
+       for p in periods:
+           n = n * p // math.gcd(n, p)
+           if n > self._SHARED_BUF_MAX:
+               print("Function generator: these channels' cycles share no "
+                     "practical common length, so some may show a small step "
+                     "each time the output buffer repeats "
+                     f"(every {longest / self._resolve_ao_sample_rate():.3g} s). "
+                     "Frequencies that divide evenly into the AO sample rate avoid it.")
+               return longest
+       target = n * max(1, -(-longest // n))     # smallest multiple >= longest
+       return target if target <= self._SHARED_BUF_MAX else n
+
+   def _arm_once_hold(self, once_passes):
+       """After the longest "Once" pass has played, switch those channels to
+       a steady F2. The sweep buffer already holds F2 after its pass, so the
+       switch lands inside that hold; it restarts the output task, which
+       briefly restarts every running channel from the start of its cycle."""
+       if not once_passes or not any(s.is_running for s in self._ch_states):
+           return
+       timer = QTimer(self)
+       timer.setSingleShot(True)
+       timer.timeout.connect(self._enter_once_hold)
+       timer.start(int(max(once_passes) * 1000) + 250)
+       self._once_timer = timer
+
+   def _enter_once_hold(self):
+       self._once_timer = None
+       changed = False
+       for s in self._ch_states:
+           if (s.is_running and getattr(s, 'sweep_enabled', False)
+                   and s.sweep_mode == "Once" and not s.sweep_holding):
+               s.sweep_holding = True
+               changed = True
+       if changed:
+           self._teardown_task(zero_outputs=False)
+           self._rebuild_task()
+           self._refresh_ui_buttons()
+           self._update_all_radio_labels()
 
    def _rebuild_hw(self, active: list[int], waveforms: list[np.ndarray],
                    ao_sample_rate: int, buf_len: int):
@@ -1496,7 +1626,9 @@ class FunctionGeneratorDialog(QDialog):
                self.burst_finished.emit()
        except Exception as e:
            print(f"Function generator: software-timed write error: {e}")
-           self._teardown_task(zero_outputs=False)
+           # Try to leave the outputs at rest rather than wherever the last
+           # write left them; teardown logs it if the device refuses.
+           self._teardown_task(zero_outputs=True)
            for s in self._ch_states:
                s.is_running = False
            self._refresh_ui_buttons()
@@ -1970,5 +2102,8 @@ APP_SPEC = {
     # normal way to use this, and the original code left its button live during
     # a run.
     'requires_daq_stopped': False,
+    # With no output channel selected there is nothing to generate on, so
+    # opening is refused with a prompt pointing to Settings.
+    'requires_ao_channels': True,
     'claims': {'ao'},
 }

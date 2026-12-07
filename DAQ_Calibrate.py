@@ -151,6 +151,15 @@ def _timing_group(device_name):
     return name
 
 
+def _as_float(value, default):
+    """float(value), or `default` for a blank or non-numeric cell."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return default
+    return default if np.isnan(f) else f
+
+
 def _read_live(settings_df, selected_daq, n_avg=200):
     """Quick burst read — returns a list of per-channel float means in
     settings_df row order.
@@ -428,7 +437,7 @@ class CalibrateWindow(_ChannelWindowBase):
 
         # Digital-output toggles: idx -> QPushButton, plus the state we believe
         # each line is in. State is refreshed from the live reading pushed in by
-        # the main app, so an external writer (CT / FF) can't leave the button
+        # the main app, so an external writer (an app) can't leave the button
         # lying about the line.
         self._do_buttons = {}
         self._do_states  = {}
@@ -574,7 +583,7 @@ class CalibrateWindow(_ChannelWindowBase):
         btn.setToolTip(tip)
 
     def _on_digital_reading(self, idx, on):
-        # An output line can also be driven by CT / FF, so trust the reading
+        # An output line can also be driven by an app, so trust the reading
         # over what this window last set.
         if idx in self._do_buttons and on != bool(self._do_states.get(idx)):
             self._do_states[idx] = on
@@ -700,7 +709,12 @@ class CalibrateWindow(_ChannelWindowBase):
         self._error_labels[idx].setText(f"{float(value):.6f}")
 
     def _do_zero(self, idx):
-        val = self._get_current_reading(idx)
+        """Set the offset so this channel reads 0 now.
+
+        Measured without any offset, so zeroing a channel that already has
+        one replaces it rather than stacking on it (no Reset needed first).
+        """
+        val = self._get_uncorrected_reading(idx)
         if val is not None:
             self._set_error(idx, val)
 
@@ -712,17 +726,38 @@ class CalibrateWindow(_ChannelWindowBase):
         for idx in self._error_labels:
             self._do_reset(idx)
 
-    def _get_current_reading(self, idx):
+    def _applied_error(self, idx):
+        """The offset the running acquisition is subtracting from channel idx
+        (b - bias, from the main app's live calibration arrays)."""
+        app = self.main_app
+        try:
+            b = float(self.settings_df.loc[idx, 'b'])
+            return b - float(app.calib_bias[list(self.settings_df.index).index(idx)])
+        except Exception:
+            return float(self._saved_errors.get(idx, 0.0))
+
+    def _get_uncorrected_reading(self, idx):
+        """Channel idx in engineering units (Mx·V + b) with no error offset.
+
+        While acquiring: the mean of the last 100 live samples, which already
+        have the applied offset taken off, plus that offset back. While
+        stopped: a short raw voltage read scaled by the channel's Mx and b.
+        """
         app = self.main_app
         if app is not None and getattr(app, 'continue_running', False) \
                 and getattr(app, 'total_written', 0) > 0:
             n_avg = min(100, app.total_written)
-            return float(np.mean(app.rb_tail(idx, n_avg)))
+            return float(np.mean(app.rb_tail(idx, n_avg))) + self._applied_error(idx)
         try:
-            return _read_live(self.settings_df, self.selected_daq, n_avg=200)[idx]
+            volts = _read_live(self.settings_df, self.selected_daq, n_avg=200)
         except Exception as e:
             QMessageBox.warning(self, "DAQ Error", str(e))
             return None
+        pos = list(self.settings_df.index).index(idx)
+        row = self.settings_df.loc[idx]
+        mx = _as_float(row.get('Mx', 1.0), 1.0)
+        b = _as_float(row.get('b', 0.0), 0.0)
+        return float(volts[pos]) * mx + b
 
     def _save_all_calibrations(self):
         """Apply every pending error offset immediately; the window stays open."""
@@ -753,7 +788,7 @@ class CalibrateWindow(_ChannelWindowBase):
         self.calibration_saved.emit(dict(self._saved_errors))
 
     def set_calibrate_allowed(self, allowed: bool, tooltip: str = ""):
-        """Called by the main app to gate Save Calibration when CT/FF is open."""
+        """Called by the main app to gate Save Calibration while an app that blocks it is open."""
         if self._save_btn is None:
             return
         self._save_btn.setEnabled(bool(allowed))

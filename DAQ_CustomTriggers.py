@@ -29,7 +29,7 @@ Locking
 While dialog is open:
   - Run button in main window is disabled.
   - Function Generator button is disabled.
-  - Flow Failure button is disabled.
+  - Other apps that drive analog output are disabled (APP_SPEC claims).
 Filename field in main window is NOT locked (we have our own field here).
 
 Autosave and Hold:
@@ -778,7 +778,7 @@ class CustomTriggersDialog(QDialog):
         # Gray out the function generator (launch button + its own Start/Stop)
         # while Custom Triggers is open — generation is driven from here.
         self._lock_func_gen(locked)
-        # Gray out the Flow Failure button while Custom Triggers is open.
+        # Grey out other apps that claim analog output while this is open.
         self._refresh_app_bar()
         # On unlock (dialog closing), re-enable the Custom Triggers launch
         # button itself. start_task()->disable_buttons() turns it off when an
@@ -790,7 +790,7 @@ class CustomTriggersDialog(QDialog):
         if not locked:
             self._refresh_app_bar()
 
-    # ------------------------------------------------------------------ flow failure locking
+    # ------------------------------------------------------------------ app bar locking
 
     def _refresh_app_bar(self):
         """Ask the main window to re-evaluate every app button.
@@ -1307,7 +1307,10 @@ class CustomTriggersDialog(QDialog):
     def _run_events(self, rows, mw, token):
         # A disarm (stop, force stop, close) bumps the token, so events still
         # waiting behind a Wait are dropped rather than fired after the stop.
-        if token != self._event_token or not self._armed:
+        # Once the stopping event has run the Stop Actions (_ending, e.g.
+        # during post-trigger), they are dropped too: a digital output set
+        # HIGH after its Clear would stay HIGH.
+        if token != self._event_token or not self._armed or self._ending:
             return
         for k, row in enumerate(rows):
             if row['type_cb'].currentText() == _EVT_WAIT:
@@ -1363,21 +1366,13 @@ class CustomTriggersDialog(QDialog):
             self._write_do(event_type, True, mw)
 
     def _start_recording_with_pretrigger(self, mw, pre_ms: float):
-        """Inject pre-trigger samples then start recording in the main window."""
-        if pre_ms > 0:
-            pre_samples = int(pre_ms / 1000.0 * self.sample_rate)
-            if pre_samples > 0:
-                try:
-                    with mw.record_lock:
-                        for ch_idx in range(len(mw.record_buffers)):
-                            hist = mw.rb_tail(ch_idx, pre_samples)
-                            if hist is not None and hist.size > 0:
-                                mw.record_buffers[ch_idx].insert(0, hist.copy())
-                except Exception:
-                    pass
+        """Start recording in the main window, keeping `pre_ms` of history
+        from before the trigger. The main window adds that history itself,
+        aligned with the first recorded block (see its start_recording)."""
+        pre_samples = int(pre_ms / 1000.0 * self.sample_rate) if pre_ms > 0 else 0
         try:
             if not mw.is_recording:
-                mw.start_recording()
+                mw.start_recording(pre_samples=pre_samples)
         except AttributeError:
             pass
 
@@ -1532,6 +1527,19 @@ class CustomTriggersDialog(QDialog):
             self._do_autosave(mw)
             self._disarm()
             return
+
+        # Not running and not yet triggered: the acquisition stopped (or never
+        # started) before the trigger. A few polls of grace cover the moment
+        # between Start Event and the acquisition coming up; without this the
+        # dialog would stay armed until Force Stop.
+        if not mw.continue_running:
+            self._idle_polls = getattr(self, '_idle_polls', 0) + 1
+            if self._idle_polls >= 5:
+                self._set_status("■ Acquisition stopped before the trigger", "#c0392b")
+                self._execute_stop_events(mw)
+                self._disarm()
+            return
+        self._idle_polls = 0
 
         try:
             total = int(mw.total_written)
@@ -1813,9 +1821,14 @@ class CustomTriggersDialog(QDialog):
 
     def _do_autosave(self, mw):
         """If autosave is enabled, set the pending save path on the main window
-        so _stop_recording saves there automatically without a dialog."""
+        so _stop_recording saves there automatically without a dialog.
+
+        Only while this event's recording is running: with nothing recording
+        (stopped before the trigger, or before a Start Recording behind a Wait)
+        the path would sit on the main window and catch its next recording.
+        """
         fpath = getattr(self, '_autosave_filepath', None)
-        if fpath:
+        if fpath and getattr(mw, 'is_recording', False):
             try:
                 mw._pending_autosave_path = fpath
             except AttributeError:
@@ -1826,6 +1839,7 @@ class CustomTriggersDialog(QDialog):
 
     def _disarm(self):
         self._event_token += 1          # drop events still behind a Wait
+        self._idle_polls = 0
         self._armed     = False
         self._ending    = False
         self._triggered = False

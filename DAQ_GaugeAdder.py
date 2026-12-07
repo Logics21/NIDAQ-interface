@@ -1029,6 +1029,9 @@ class GaugeRowWidget(QWidget):
            f"Show this gauge in another unit (channel unit: {unit})" if targets
            else "No other units available for this channel's unit")
        self._show_range()
+       # An open gauge still shows the old channel; close it, as a Type or
+       # Unit change does.
+       self._close_gauge()
 
    def _units(self):
        """The _UnitView for the current channel and Unit choice."""

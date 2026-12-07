@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Created at run time next to the app
+_daq_cache/
+_daq_recovery/
+GioDAQ_log.txt
+GioDAQ_log.txt.1
+default_settings_backup.xlsx
+
+# PyInstaller output (builds are made from the parent folder, but just in case)
+build/
+dist/
+*.spec
