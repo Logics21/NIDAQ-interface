@@ -53,8 +53,69 @@ from PyQt5.QtWidgets import (QDialog, QGridLayout, QHBoxLayout, QVBoxLayout, QLa
                             QPushButton, QComboBox, QRadioButton, QButtonGroup, QWidget,
                             QGroupBox, QTableWidget, QTableWidgetItem, QHeaderView,
                             QDialogButtonBox, QMessageBox, QCheckBox, QSlider,
-                            QSizePolicy)
-from PyQt5.QtCore import QTimer, pyqtSignal, Qt
+                            QSizePolicy, QStyledItemDelegate, QStyle,
+                            QStyleOptionViewItem)
+from PyQt5.QtCore import QTimer, pyqtSignal, Qt, QSize
+from PyQt5.QtGui import QColor, QFontMetrics, QPalette
+
+
+# Waveform dropdown: items loaded from the settings file carry this role, and
+# _WaveformItemDelegate draws a coloured note after their name.
+_FROM_SETTINGS_ROLE = Qt.UserRole + 1
+_FROM_SETTINGS_TEXT = "(from settings file)"
+_FROM_SETTINGS_COLOR = "#1e8449"    # green
+
+
+class _WaveformItemDelegate(QStyledItemDelegate):
+    """Draws the item as usual, then a coloured "(from settings file)" note
+    after the name of functions loaded from Settings. The note is painted
+    only; the item's text stays the bare name, which is what the code looks
+    functions up by."""
+
+    _GAP = 8
+
+    @staticmethod
+    def _font(option):
+        """The font the popup list actually draws in. On Windows/Fusion the
+        combo applies the menu font to its list, which can differ from the
+        font carried in the item's style option."""
+        return option.widget.font() if option.widget is not None else option.font
+
+    def _note_font(self, option):
+        f = self._font(option)
+        f.setItalic(True)
+        return f
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        if not index.data(_FROM_SETTINGS_ROLE):
+            return
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        style = opt.widget.style() if opt.widget else None
+        if style is None:
+            return
+        text_rect = style.subElementRect(QStyle.SE_ItemViewItemText, opt, opt.widget)
+        name_w = QFontMetrics(self._font(opt)).horizontalAdvance(opt.text)
+        painter.save()
+        painter.setFont(self._note_font(opt))
+        selected = bool(opt.state & QStyle.State_Selected)
+        painter.setPen(opt.palette.highlightedText().color() if selected
+                       else QColor(_FROM_SETTINGS_COLOR))
+        r = text_rect.adjusted(name_w + self._GAP, 0, 0, 0)
+        painter.drawText(r, Qt.AlignVCenter | Qt.AlignLeft, _FROM_SETTINGS_TEXT)
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        if index.data(_FROM_SETTINGS_ROLE):
+            opt = QStyleOptionViewItem(option)
+            self.initStyleOption(opt, index)
+            name_w = QFontMetrics(self._font(opt)).horizontalAdvance(opt.text)
+            note_w = QFontMetrics(self._note_font(opt)).horizontalAdvance(_FROM_SETTINGS_TEXT)
+            size = QSize(max(size.width(), name_w + 12) + 2 * self._GAP + note_w,
+                         size.height())
+        return size
 
 
 def _fg_settings_path():
@@ -293,7 +354,8 @@ class FunctionGeneratorDialog(QDialog):
        self.waveform_type_var = QComboBox()
        self._BASE_WAVEFORMS = ["Sine", "Square", "Triangular", "Sawtooth", "DC", "Custom"]
        self._custom_funcs = self._load_custom_functions()
-       self.waveform_type_var.addItems(self._BASE_WAVEFORMS + list(self._custom_funcs.keys()))
+       self.waveform_type_var.setItemDelegate(_WaveformItemDelegate(self.waveform_type_var))
+       self._fill_waveform_combo()
        layout.addWidget(self.waveform_type_var, r + 1, 0)
 
        self._amplitude_label = QLabel(f"Amplitude\n({self._chan_unit()})")
@@ -380,19 +442,16 @@ class FunctionGeneratorDialog(QDialog):
        sweep_grid.setContentsMargins(0, 0, 0, 0)
        sweep_grid.setVerticalSpacing(4)
 
-       self.sweep_type_group = QButtonGroup(self)
-       self._sweep_lin_radio = QRadioButton("Linear")
-       self._sweep_log_radio = QRadioButton("Log")
-       self._sweep_lin_radio.setChecked(True)
-       self.sweep_type_group.addButton(self._sweep_lin_radio, 0)
-       self.sweep_type_group.addButton(self._sweep_log_radio, 1)
+       # Linear / Log progression of the frequency across the sweep.
+       self.sweep_type_combo = QComboBox()
+       self.sweep_type_combo.addItem("Linear", False)   # data: is log?
+       self.sweep_type_combo.addItem("Log", True)
+       self.sweep_type_combo.setToolTip(
+           "How the frequency moves from F1 to F2:\n"
+           "  Linear: the same number of Hz per second throughout.\n"
+           "  Log:    the same ratio per second (e.g. octaves per second).")
        sweep_grid.addWidget(QLabel("Sweep:"), 0, 0)
-       lin_log = QHBoxLayout()
-       lin_log.setContentsMargins(0, 0, 0, 0)
-       lin_log.addWidget(self._sweep_lin_radio)
-       lin_log.addWidget(self._sweep_log_radio)
-       lin_log_w = QWidget(); lin_log_w.setLayout(lin_log)
-       sweep_grid.addWidget(lin_log_w, 1, 0)
+       sweep_grid.addWidget(self.sweep_type_combo, 1, 0)
 
        sweep_grid.addWidget(QLabel("Freq 1 (Hz):"), 0, 1)
        self.sweep_f1_entry = QLineEdit("1")
@@ -501,6 +560,8 @@ class FunctionGeneratorDialog(QDialog):
        # DC entry <-> slider two-way sync
        self.dc_slider.valueChanged.connect(self._on_dc_slider_changed)
        self.dc_offset_entry.textChanged.connect(self._on_dc_text_changed)
+       self.dc_offset_entry.textChanged.connect(self._check_output_range)
+       self.amplitude_entry.textChanged.connect(self._check_output_range)
        self.dc_offset_entry.editingFinished.connect(self._on_dc_editing_finished)
        self._update_dc_slider_range()
 
@@ -524,7 +585,7 @@ class FunctionGeneratorDialog(QDialog):
        s.frequency     = self.frequency_entry.text()
        s.multiplier    = self.multiplier_var.checkedId() or 1
        s.sweep_enabled = self.sweep_checkbox.isChecked()
-       s.sweep_log     = self._sweep_log_radio.isChecked()
+       s.sweep_log     = bool(self.sweep_type_combo.currentData())
        s.sweep_f1      = self.sweep_f1_entry.text()
        s.sweep_f2      = self.sweep_f2_entry.text()
        s.sweep_time    = self.sweep_time_entry.text()
@@ -549,7 +610,7 @@ class FunctionGeneratorDialog(QDialog):
        self.sweep_checkbox.blockSignals(True)
        self.sweep_checkbox.setChecked(bool(s.sweep_enabled))
        self.sweep_checkbox.blockSignals(False)
-       (self._sweep_log_radio if s.sweep_log else self._sweep_lin_radio).setChecked(True)
+       self.sweep_type_combo.setCurrentIndex(1 if s.sweep_log else 0)
        self.sweep_f1_entry.setText(s.sweep_f1)
        self.sweep_f2_entry.setText(s.sweep_f2)
        self.sweep_time_entry.setText(s.sweep_time)
@@ -645,6 +706,59 @@ class FunctionGeneratorDialog(QDialog):
 
        # Custom + time(ms): the period comes from the points → lock Frequency.
        self._sync_custom_freq_field()
+       self._check_output_range()
+
+   # ------------------------------------------------------------------
+   # Out-of-range warning on Amplitude / DC Offset
+   # ------------------------------------------------------------------
+
+   _OUT_OF_RANGE_BG = "#f5b7b1"   # light red
+
+   def _check_output_range(self, _text=None):
+       """Turn Amplitude and DC Offset light red, with an explanatory tooltip,
+       when the signal they describe goes past the channel's Min/Max. The
+       output is clipped to that range when generated (see _build_waveform),
+       so this warns about clipping; it doesn't stop anything."""
+       if not hasattr(self, "dc_offset_entry"):
+           return
+       waveform = self.waveform_type_var.currentText()
+       entries = []
+       try:
+           dc = float(self.dc_offset_entry.text())
+           if waveform == "DC":
+               low = high = dc
+               entries = [self.dc_offset_entry]
+           elif waveform in ("Sine", "Square", "Triangular", "Sawtooth"):
+               amp = abs(float(self.amplitude_entry.text()))
+               low, high = dc - amp, dc + amp
+               entries = [self.amplitude_entry, self.dc_offset_entry]
+       except (TypeError, ValueError):
+           entries = []      # unparsable: nothing to judge yet
+
+       mn, mx = self._chan_limits(self._current_ch)
+       eps = 1e-9 * max(1.0, abs(mn), abs(mx))
+       bad = bool(entries) and (low < mn - eps or high > mx + eps)
+
+       if bad:
+           u = self._chan_unit()
+           if waveform == "DC":
+               what = f"This level ({dc:g} {u})"
+           else:
+               what = (f"With DC Offset {dc:g} and Amplitude {amp:g}, the "
+                       f"signal runs from {low:g} to {high:g} {u}. That")
+           tip = (f"{what} is outside this channel's range "
+                  f"({mn:g} to {mx:g} {u}, from DAQ Settings).\n"
+                  f"The output will be clipped at the limits, so the waveform "
+                  f"will be cut off (flat-topped).")
+       for entry in (self.amplitude_entry, self.dc_offset_entry):
+           if bad and entry in entries:
+               pal = entry.palette()
+               pal.setColor(QPalette.Base, QColor(self._OUT_OF_RANGE_BG))
+               entry.setPalette(pal)
+               entry.setToolTip(tip)
+           else:
+               entry.setPalette(QPalette())   # back to the inherited colours
+               entry.setToolTip("")
 
    # ------------------------------------------------------------------
    # DC level: entry <-> slider sync (applied at next start)
@@ -1755,6 +1869,22 @@ class FunctionGeneratorDialog(QDialog):
            print(f"Function generator: could not load custom functions: {e}")
        return funcs
 
+   def _fill_waveform_combo(self):
+       """(Re)fill the waveform dropdown: built-ins, then the functions from
+       the settings file, which are marked for the "(from settings file)" note."""
+       combo = self.waveform_type_var
+       combo.clear()
+       combo.addItems(self._BASE_WAVEFORMS)
+       for name in self._custom_funcs:
+           combo.addItem(name)
+           combo.setItemData(combo.count() - 1, True, _FROM_SETTINGS_ROLE)
+           combo.setItemData(combo.count() - 1, "Saved in DAQ Settings → App "
+                             "Settings → FG Custom Functions.", Qt.ToolTipRole)
+       # Let the popup grow past the combo's width so the notes aren't cut off.
+       view = combo.view()
+       view.setMinimumWidth(view.sizeHintForColumn(0) + 2 * view.frameWidth()
+                            + view.verticalScrollBar().sizeHint().width())
+
    def _reload_custom_functions_into_combo(self):
        """Re-read custom functions and refresh the dropdown, preserving the
        current selection when still available. Called when the dialog is shown
@@ -1767,8 +1897,7 @@ class FunctionGeneratorDialog(QDialog):
        self._custom_funcs = new
        cur = self.waveform_type_var.currentText()
        self.waveform_type_var.blockSignals(True)
-       self.waveform_type_var.clear()
-       self.waveform_type_var.addItems(self._BASE_WAVEFORMS + list(new.keys()))
+       self._fill_waveform_combo()
        idx = self.waveform_type_var.findText(cur)
        self.waveform_type_var.setCurrentIndex(idx if idx >= 0 else 0)
        self.waveform_type_var.blockSignals(False)
