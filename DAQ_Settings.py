@@ -6705,7 +6705,7 @@ class DAQSettingsWindow(QMainWindow):
    def __init__(self):
        super().__init__()
        self.setWindowTitle("DAQ Settings")
-       self.resize(1000, 680)
+       self.resize(1200, 680)
 
        central = QWidget()
        lay = QVBoxLayout(central)

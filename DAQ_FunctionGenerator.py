@@ -52,7 +52,8 @@ except ImportError:      # older nidaqmx layouts
 from PyQt5.QtWidgets import (QDialog, QGridLayout, QHBoxLayout, QVBoxLayout, QLabel, QLineEdit,
                             QPushButton, QComboBox, QRadioButton, QButtonGroup, QWidget,
                             QGroupBox, QTableWidget, QTableWidgetItem, QHeaderView,
-                            QDialogButtonBox, QMessageBox, QCheckBox, QSlider)
+                            QDialogButtonBox, QMessageBox, QCheckBox, QSlider,
+                            QSizePolicy)
 from PyQt5.QtCore import QTimer, pyqtSignal, Qt
 
 
@@ -178,6 +179,8 @@ class FunctionGeneratorDialog(QDialog):
        self._ao_sample_rate         = ao_sample_rate
 
        self.setWindowTitle("Function Generator")
+       # No "?" in the title bar (it does nothing here), as in DAQ_AppBase.
+       self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
 
        n = max(1, len(default_settings_output))
        self._ch_states: list[_ChannelState] = [_ChannelState() for _ in range(n)]
@@ -237,8 +240,7 @@ class FunctionGeneratorDialog(QDialog):
 
    def _setup_ui(self):
        n_ch = len(self._ch_states)
-       dialog_h = 268
-       self.setFixedSize(560, dialog_h)
+       self.setFixedWidth(560)   # height is fitted to the content below
 
        layout = QGridLayout(self)
        layout.setVerticalSpacing(4)
@@ -247,13 +249,20 @@ class FunctionGeneratorDialog(QDialog):
        if n_ch > 1:
            ch_group = QGroupBox()   # border preserved; no title text
            ch_group_layout = QHBoxLayout(ch_group)
-           ch_group_layout.setContentsMargins(4, 2, 4, 2)
+           ch_group_layout.setContentsMargins(4, 0, 4, 0)
+           # Natural height only: don't take a share of the dialog's spare
+           # vertical space.
+           ch_group.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
            ch_group_layout.setSpacing(12)
 
            self._ch_radio_group = QButtonGroup(self)
            self._ch_radios: list[QRadioButton] = []
 
-           ch_group_layout.addWidget(QLabel("Channel:"))
+           ch_label = QLabel("Channel:")
+           ch_font = ch_label.font()
+           ch_font.setBold(True)
+           ch_label.setFont(ch_font)
+           ch_group_layout.addWidget(ch_label)
            ch_group_layout.addStretch()
 
            for i in range(n_ch):
@@ -265,26 +274,29 @@ class FunctionGeneratorDialog(QDialog):
 
            self._ch_radio_group.buttonClicked[int].connect(self._on_channel_selected)
 
-           layout.addWidget(ch_group, 0, 0, 1, 4)
+           # Wrapped so a bottom margin can separate it from the function row.
+           ch_wrap = QWidget()
+           ch_wrap_layout = QVBoxLayout(ch_wrap)
+           ch_wrap_layout.setContentsMargins(0, 0, 0, 8)
+           ch_wrap_layout.addWidget(ch_group)
+           layout.addWidget(ch_wrap, 0, 0, 1, 5)
 
            self.start_all_button = None
-           self.stop_all_button  = None
        else:
            self._ch_radio_group = None
            self._ch_radios = []
            self.start_all_button = None
-           self.stop_all_button  = None
 
        # Rows 1-2 — waveform + amplitude + DC + duty cycle
        r = 1
-       layout.addWidget(QLabel("Select Function:"), r, 0)
+       layout.addWidget(QLabel("Select Function:"), r, 0, Qt.AlignBottom)
        self.waveform_type_var = QComboBox()
        self._BASE_WAVEFORMS = ["Sine", "Square", "Triangular", "Sawtooth", "DC", "Custom"]
        self._custom_funcs = self._load_custom_functions()
        self.waveform_type_var.addItems(self._BASE_WAVEFORMS + list(self._custom_funcs.keys()))
        layout.addWidget(self.waveform_type_var, r + 1, 0)
 
-       self._amplitude_label = QLabel(f"Amplitude ({self._chan_unit()}):")
+       self._amplitude_label = QLabel(f"Amplitude\n({self._chan_unit()})")
        layout.addWidget(self._amplitude_label, r, 1)
        self.amplitude_entry = QLineEdit("2.5")
        layout.addWidget(self.amplitude_entry, r + 1, 1)
@@ -296,28 +308,42 @@ class FunctionGeneratorDialog(QDialog):
        self.edit_points_btn.setVisible(False)
        layout.addWidget(self.edit_points_btn, r + 1, 1)
 
-       self._dc_offset_label = QLabel(f"DC Offset ({self._chan_unit()}):")
+       self._dc_offset_label = QLabel(f"DC Offset\n({self._chan_unit()})")
        layout.addWidget(self._dc_offset_label, r, 2)
        self.dc_offset_entry = QLineEdit("2.5")
        layout.addWidget(self.dc_offset_entry, r + 1, 2)
 
-       self.duty_cycle_label = QLabel("Duty Cycle (%):")
+       self.duty_cycle_label = QLabel("Duty Cycle\n(%)")
        layout.addWidget(self.duty_cycle_label, r, 3)
        self.duty_cycle_entry = QLineEdit("50")
        layout.addWidget(self.duty_cycle_entry, r + 1, 3)
+       # Narrow value columns; the function combo takes the spare width.
+       for entry in (self.amplitude_entry, self.dc_offset_entry,
+                     self.duty_cycle_entry):
+           entry.setMaximumWidth(80)
+       layout.setColumnStretch(0, 1)
 
        # Rows 3-4 — frequency + multiplier (normal) OR sweep controls.
        # Wrapped in a fixed-height container so hiding them doesn't collapse
        # the grid row and shift the waveform/button rows.
        freq_outer = QWidget()
        freq_vbox  = QVBoxLayout(freq_outer)
-       freq_vbox.setContentsMargins(0, 0, 0, 0)
+       # Top margin: a gap between the function row and these headers.
+       freq_vbox.setContentsMargins(0, 14, 0, 0)
        freq_vbox.setSpacing(2)
 
-       # Sweep enable checkbox
-       self.sweep_checkbox = QCheckBox("Sweep mode (F1 → F2)")
+       # Sweep enable checkbox — sits in the function row, after Duty Cycle.
+       # Header label on the label row, checkbox on the input row, like the
+       # other columns. Clicking the label toggles the checkbox too.
+       self.sweep_checkbox = QCheckBox()
        self.sweep_checkbox.toggled.connect(self._on_sweep_toggled)
-       freq_vbox.addWidget(self.sweep_checkbox)
+       self._sweep_label = QLabel("Sweep mode\n(F1 → F2)")
+       self._sweep_label.mousePressEvent = (
+           lambda e: self.sweep_checkbox.toggle()
+           if e.button() == Qt.LeftButton and self.sweep_checkbox.isEnabled()
+           else None)
+       layout.addWidget(self._sweep_label, r, 4)
+       layout.addWidget(self.sweep_checkbox, r + 1, 4)
 
        # ---- Normal frequency + multiplier (shown when sweep is OFF) ----
        self._normal_freq_widget = QWidget()
@@ -376,24 +402,37 @@ class FunctionGeneratorDialog(QDialog):
        sweep_grid.addWidget(self.sweep_f2_entry, 1, 2)
        sweep_grid.addWidget(QLabel("Duration (s):"), 0, 3)
        self.sweep_time_entry = QLineEdit("1.0")
+       self.sweep_time_entry.setToolTip(
+           "Time for one F1→F2 sweep. In the F1 → F2 → F1 modes the way\n"
+           "back takes the same again, so one full cycle is 2 × Duration.")
        sweep_grid.addWidget(self.sweep_time_entry, 1, 3)
        sweep_grid.addWidget(QLabel("Mode:"), 0, 4)
        self.sweep_mode_combo = QComboBox()
-       self.sweep_mode_combo.addItems(
-           ["Repeat", "Up-Down", "Once", "Up-Down (stop)", "Once (stop)"])
+       # Shown text -> internal mode key (the key is what's stored and used).
+       for text, key in (("F1 → F2, repeat",       "Repeat"),
+                         ("F1 → F2 → F1, repeat",  "Up-Down"),
+                         ("F1 → F2, hold",         "Once"),
+                         ("F1 → F2, stop",         "Once (stop)"),
+                         ("F1 → F2 → F1, stop",    "Up-Down (stop)")):
+           self.sweep_mode_combo.addItem(text, key)
        self.sweep_mode_combo.setToolTip(
-           "Continuous — runs until Stop is pressed:\n"
-           "  Repeat:   F1→F2 then snap back to F1 and repeat.\n"
-           "  Up-Down:  F1→F2→F1 continuously (no snap-back).\n"
-           "  Once:     sweep F1→F2 then hold, oscillating at F2.\n"
+           "Duration is the time for one F1→F2 sweep; F2→F1 takes the same.\n"
            "\n"
-           "Run-once — generates a single pass, then stops and drops to 0\n"
+           "Continuous — runs until Stop is pressed:\n"
+           "  F1 → F2, repeat:       F1→F2, snap back to F1, repeat.\n"
+           "                         One cycle = Duration.\n"
+           "  F1 → F2 → F1, repeat:  up and back down, repeat.\n"
+           "                         One cycle = 2 × Duration.\n"
+           "  F1 → F2, hold:         one F1→F2 sweep, then keeps\n"
+           "                         oscillating at F2.\n"
+           "\n"
+           "Run-once — one pass, then stops and drops to 0\n"
            "(or the channel's nearest limit if 0 is outside its range):\n"
-           "  Up-Down (stop): one F1→F2→F1 pass.\n"
-           "  Once (stop):    one F1→F2 pass.\n"
+           "  F1 → F2, stop:         takes Duration.\n"
+           "  F1 → F2 → F1, stop:    takes 2 × Duration.\n"
            "\n"
            "With several channels started together the pass is set by the\n"
-           "\"(stop)\" channel, and every running channel stops with it."
+           "\"stop\" channel, and every running channel stops with it."
        )
        sweep_grid.addWidget(self.sweep_mode_combo, 1, 4)
        self._sweep_widget.setVisible(False)
@@ -419,9 +458,12 @@ class FunctionGeneratorDialog(QDialog):
        dc_hbox.addWidget(self._dc_slider_max_label)
        self._dc_slider_widget.setVisible(False)
        freq_vbox.addWidget(self._dc_slider_widget)
+       # Spare height stays below the controls instead of opening gaps
+       # between the labels and their fields.
+       freq_vbox.addStretch(1)
 
        # Span 2 grid rows (r+2 and r+3) so the container fills the same space
-       layout.addWidget(freq_outer, r + 2, 0, 2, 4)
+       layout.addWidget(freq_outer, r + 2, 0, 2, 5)
        self._freq_outer = freq_outer
 
        # Row 5 — Start / Stop / Close
@@ -432,16 +474,29 @@ class FunctionGeneratorDialog(QDialog):
        self.stop_button.clicked.connect(self._stop_current)
        self.stop_button.setEnabled(False)
 
+       # Shown while any channel other than the selected one is generating.
+       self.stop_all_button = QPushButton("■ Stop All")
+       self.stop_all_button.setToolTip("Stop every running channel.")
+       self.stop_all_button.clicked.connect(self._stop_all)
+       self.stop_all_button.setVisible(False)
+
        close_button = QPushButton("Close")
        close_button.clicked.connect(self.close)
 
        btn_container = QWidget()
        btn_layout = QHBoxLayout(btn_container)
-       btn_layout.setContentsMargins(0, 0, 0, 0)
+       # Top margin: a gap between the fields above and the buttons.
+       btn_layout.setContentsMargins(0, 14, 0, 0)
        btn_layout.addWidget(self.start_button)
        btn_layout.addWidget(self.stop_button)
+       btn_layout.addWidget(self.stop_all_button)
        btn_layout.addWidget(close_button)
-       layout.addWidget(btn_container, r + 4, 0, 1, 4)
+       layout.addWidget(btn_container, r + 4, 0, 1, 5)
+
+       # Fit the height now, while the frequency row (the tallest of the
+       # frequency / sweep / DC-slider variants) is the one showing, so the
+       # dialog doesn't resize when the waveform or sweep mode changes.
+       self.setFixedHeight(layout.minimumSize().height())
 
        # DC entry <-> slider two-way sync
        self.dc_slider.valueChanged.connect(self._on_dc_slider_changed)
@@ -473,7 +528,7 @@ class FunctionGeneratorDialog(QDialog):
        s.sweep_f1      = self.sweep_f1_entry.text()
        s.sweep_f2      = self.sweep_f2_entry.text()
        s.sweep_time    = self.sweep_time_entry.text()
-       s.sweep_mode    = self.sweep_mode_combo.currentText()
+       s.sweep_mode    = self.sweep_mode_combo.currentData()
 
    def _load_channel_to_ui(self, ch_idx: int):
        if ch_idx < 0 or ch_idx >= len(self._ch_states):
@@ -499,7 +554,8 @@ class FunctionGeneratorDialog(QDialog):
        self.sweep_f2_entry.setText(s.sweep_f2)
        self.sweep_time_entry.setText(s.sweep_time)
        if s.sweep_mode in self._SWEEP_MODES:
-           self.sweep_mode_combo.setCurrentText(s.sweep_mode)
+           self.sweep_mode_combo.setCurrentIndex(
+               self.sweep_mode_combo.findData(s.sweep_mode))
        self.on_waveform_select(s.waveform_type)
        self._refresh_ui_buttons()
 
@@ -517,6 +573,13 @@ class FunctionGeneratorDialog(QDialog):
        running = self._ch_states[self._current_ch].is_running
        self.start_button.setEnabled(not self._ct_locked and not running)
        self.stop_button.setEnabled(not self._ct_locked and running)
+       # Stop All is offered whenever some channel other than the selected
+       # one is running (so it's reachable without switching channels); it's
+       # hidden only when nothing runs or the selected channel runs alone.
+       others_running = any(s.is_running for i, s in enumerate(self._ch_states)
+                            if i != self._current_ch)
+       self.stop_all_button.setVisible(others_running)
+       self.stop_all_button.setEnabled(not self._ct_locked)
        # The DC level is written into the AO buffer at start, so it can only be
        # changed while this channel is stopped.
        self.dc_slider.setEnabled(not self._ct_locked and not running)
@@ -549,8 +612,8 @@ class FunctionGeneratorDialog(QDialog):
        dc_visible = not is_custom and not is_custom_func
        # For DC the field IS the output level, not an offset on a carrier.
        u = self._chan_unit()
-       self._amplitude_label.setText(f"Amplitude ({u}):")
-       self._dc_offset_label.setText(f"DC ({u}):" if is_dc else f"DC Offset ({u}):")
+       self._amplitude_label.setText(f"Amplitude\n({u})")
+       self._dc_offset_label.setText(f"DC\n({u})" if is_dc else f"DC Offset\n({u})")
        self._dc_offset_label.setVisible(dc_visible)
        self.dc_offset_entry.setVisible(dc_visible)
 
@@ -566,6 +629,7 @@ class FunctionGeneratorDialog(QDialog):
        # Sweep mode applies only to the periodic carrier waveforms.
        can_sweep = waveform in ("Sine", "Square", "Triangular", "Sawtooth")
        self.sweep_checkbox.setVisible(can_sweep)
+       self._sweep_label.setVisible(can_sweep)
        sweeping = can_sweep and self.sweep_checkbox.isChecked()
 
        # Frequency + Multiplier (normal) vs Sweep controls. Keep the outer
@@ -1761,6 +1825,7 @@ class FunctionGeneratorDialog(QDialog):
        self._refresh_ui_buttons()
        self.start_button.setToolTip(tip)
        self.stop_button.setToolTip(tip)
+       self.stop_all_button.setToolTip(tip or "Stop every running channel.")
 
    @property
    def is_running(self) -> bool:

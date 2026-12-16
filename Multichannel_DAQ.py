@@ -981,7 +981,7 @@ def _exec_settings_dialog(parent, on_saved, load_path=None):
     """
     dlg = QDialog(parent)
     dlg.setWindowTitle("DAQ Settings")
-    dlg.resize(1000, 680)
+    dlg.resize(1200, 680)
     layout = QVBoxLayout(dlg)
     widget = DAQSettingsWidget(dlg)
     widget.settings_saved.connect(on_saved)
