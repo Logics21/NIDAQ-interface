@@ -1808,7 +1808,7 @@ class _CustomFunctionDialog(QDialog):
     }
 
     def __init__(self, points, x_unit, min_v, max_v, ch_name, parent=None,
-                 y_unit="V"):
+                 y_unit="V", range_text=None):
         super().__init__(parent)
         self.setWindowTitle(f"Custom Function — {ch_name}")
         self._min_v = float(min_v)
@@ -1860,7 +1860,8 @@ class _CustomFunctionDialog(QDialog):
         row_btns.addWidget(del_btn)
         left.addLayout(row_btns)
 
-        rng = QLabel(f"Output is clipped to the channel range: "
+        rng = QLabel(range_text if range_text is not None else
+                     f"Output is clipped to the channel range: "
                      f"{self._min_v:g} … {self._max_v:g} {self._y_unit}")
         rng.setStyleSheet("color: #666;")
         rng.setWordWrap(True)

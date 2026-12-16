@@ -114,6 +114,16 @@ def _clear_widget(widget: QWidget) -> None:
        QWidget().setLayout(old_layout)
 
 
+class _ClickableLabel(QLabel):
+    """A text-only label that emits a signal when clicked."""
+
+    clicked = pyqtSignal()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+
+
 # ---------------------------------------------------------------------------
 # Main widget
 # ---------------------------------------------------------------------------
@@ -1493,8 +1503,7 @@ class DAQSettingsWidget(QGroupBox):
    # ------------------------------------------------------------------
 
    def __init__(self, parent=None, title="Channel Settings"):
-       super().__init__(title, parent)
-       self.setAlignment(Qt.AlignHCenter)
+       super().__init__("", parent)
 
        self.entry_widgets: dict = {}
        self.check_vars: dict = {}
@@ -1537,6 +1546,17 @@ class DAQSettingsWidget(QGroupBox):
 
        root = QVBoxLayout(self)
 
+       # Help marker in the upper-right of the group box, replacing the title.
+       header_row = QHBoxLayout()
+       header_row.addStretch()
+       self.help_label = _ClickableLabel("?")
+       self.help_label.setCursor(Qt.PointingHandCursor)
+       self.help_label.setToolTip("Help for this window: every tab and field, "
+                                  "what Save checks, and troubleshooting.\n"
+                                  "Opens at the section for the tab you are on.")
+       header_row.addWidget(self.help_label)
+       root.addLayout(header_row)
+
        # ── Tabs ──────────────────────────────────────────────────────
        self.tabs = QTabWidget()
        self.tab_ai     = QWidget()   # Input Channels
@@ -1572,17 +1592,11 @@ class DAQSettingsWidget(QGroupBox):
        self.save_btn  = QPushButton("Save Settings")
        self.save_as_btn = QPushButton("Save As…")
        self.close_btn = QPushButton("Close")
-       self.help_btn  = QPushButton("?")
-       self.help_btn.setFixedWidth(28)
-       self.help_btn.setToolTip("Help for this window: every tab and field, "
-                                "what Save checks, and troubleshooting.\n"
-                                "Opens at the section for the tab you are on.")
        btn_row.addStretch()
        btn_row.addWidget(self.load_btn)
        btn_row.addWidget(self.save_btn)
        btn_row.addWidget(self.save_as_btn)
        btn_row.addWidget(self.close_btn)
-       btn_row.addWidget(self.help_btn)
        root.addLayout(btn_row)
 
        # ── Signals ───────────────────────────────────────────────────
@@ -1590,7 +1604,7 @@ class DAQSettingsWidget(QGroupBox):
        self.save_btn.clicked.connect(self.save_settings)
        self.save_as_btn.clicked.connect(self.save_settings_as)
        self.close_btn.clicked.connect(self.close_window)
-       self.help_btn.clicked.connect(self._open_help)
+       self.help_label.clicked.connect(self._open_help)
 
        # ── Initial build ─────────────────────────────────────────────
        self.update_channels()
@@ -3152,17 +3166,25 @@ class DAQSettingsWidget(QGroupBox):
 
        wave_grp = QGroupBox("Custom Waveforms (point lists)")
        wg = QGridLayout(wave_grp)
-       for c, h in enumerate(["Name", "X Unit", "Points  (x:y, x:y, …)", ""]):
+       for c, h in enumerate(["Name", "X Unit", "Points  (x:y, x:y, …)", "", ""]):
            wg.addWidget(QLabel(h), 0, c)
        self._fg_wave_rows = []
        for i in range(self._N_WAVE):
            r = i + 1
            name  = QLineEdit()
+           # X unit and points are edited only through the point editor
+           # (Edit… button), so they're grayed out here.
            xunit = QComboBox(); xunit.addItems(self._FG_XUNITS)
-           pts   = QLineEdit(); pts.setPlaceholderText("e.g.  0:0, 0.25:2.5, 0.5:0, 0.75:-2.5, 1:0")
+           xunit.setEnabled(False)
+           pts   = QLineEdit(); pts.setPlaceholderText("Click Edit… to define points")
+           pts.setEnabled(False)
+           edit_btn = QPushButton("Edit…")
+           edit_btn.setToolTip("Open the point editor for this waveform.")
+           edit_btn.clicked.connect(lambda _c=False, idx=i: self._edit_fg_wave(idx))
            status = QLabel("")
            wg.addWidget(name, r, 0); wg.addWidget(xunit, r, 1)
-           wg.addWidget(pts, r, 2); wg.addWidget(status, r, 3)
+           wg.addWidget(pts, r, 2); wg.addWidget(edit_btn, r, 3)
+           wg.addWidget(status, r, 4)
            self._fg_wave_rows.append({"name": name, "xunit": xunit,
                                       "points": pts, "status": status})
            pts.textChanged.connect(lambda _t, idx=i: self._update_fg_wave_status(idx))
@@ -3179,18 +3201,23 @@ class DAQSettingsWidget(QGroupBox):
            name = QLineEdit()
            expr = QLineEdit(); expr.setPlaceholderText("e.g.  sin(2*pi*f*t) + 0.5*sin(6*pi*f*t)")
            mg.addWidget(name, grid_row, 0); mg.addWidget(expr, grid_row, 1)
-           # Preview (rendered LaTeX) + validation status on the next line.
+           # Preview (rendered LaTeX) with the validation status beside it,
+           # on the line under the expression.
            preview = QLabel("")
            preview.setTextInteractionFlags(Qt.TextSelectableByMouse)
            preview.setStyleSheet("padding: 2px 0 2px 4px;")
            status = QLabel("")
            status.setWordWrap(True)
-           mg.addWidget(preview, grid_row + 1, 1)
-           mg.addWidget(status,  grid_row + 2, 1)
+           info = QHBoxLayout()
+           info.setContentsMargins(0, 0, 0, 0)
+           info.addWidget(preview)
+           info.addSpacing(16)
+           info.addWidget(status, 1)
+           mg.addLayout(info, grid_row + 1, 1)
            self._fg_math_rows.append({"name": name, "expr": expr,
                                       "preview": preview, "status": status})
            expr.textChanged.connect(lambda _t, idx=i: self._update_fg_math_preview(idx))
-           grid_row += 3
+           grid_row += 2
        mg.setColumnStretch(1, 1)
        fg_outer.addWidget(math_grp)
        fg_outer.addStretch()
@@ -3241,6 +3268,9 @@ class DAQSettingsWidget(QGroupBox):
                lambda _t, rr=row: self._refresh_row_units(rr))
            self._apply_plot_limit_mode(row)
        pg.setColumnStretch(1, 1)
+       # Spare height goes to an empty row below the lines, so the header and
+       # line rows keep their natural height when the window grows.
+       pg.setRowStretch(self._N_PLOT_LINES + 1, 1)
        pl_outer.addWidget(_scroll_wrap(pl_inner))
        sub.addTab(pl_tab, "Plot Lines")
 
@@ -3605,6 +3635,33 @@ class DAQSettingsWidget(QGroupBox):
                       f"[{ymin:.3g}, {ymax:.3g}] (clipped to each AO channel's Min/Max)")
            status.setText(f"<span style='color:#1e8449;'>✓ valid</span>{rng}")
 
+   def _edit_fg_wave(self, idx):
+       """Open the Function Generator's point editor for waveform row idx and
+       write the result back into the (read-only) X Unit / Points fields."""
+       row = self._fg_wave_rows[idx]
+       try:
+           # Imported here: DAQ_FunctionGenerator imports this module.
+           from DAQ_FunctionGenerator import _CustomFunctionDialog
+       except Exception as e:
+           QMessageBox.warning(self, "Editor unavailable",
+                               f"Could not open the point editor:\n{e}")
+           return
+       pts, _err = _parse_points(row["points"].text())
+       ys = [y for _, y in pts]
+       min_v = min([-10.0] + ys)
+       max_v = max([10.0] + ys)
+       title = row["name"].text().strip() or f"Custom waveform {idx + 1}"
+       dlg = _CustomFunctionDialog(
+           pts, row["xunit"].currentText(), min_v, max_v, title, parent=self,
+           y_unit="V",
+           range_text="Y values are absolute output levels. When used in the "
+                      "Function Generator, output is clipped to that "
+                      "channel's range.")
+       if dlg.exec_() != QDialog.Accepted:
+           return
+       row["xunit"].setCurrentText(dlg.get_unit())
+       row["points"].setText(", ".join(f"{x:g}:{y:g}" for x, y in dlg.get_points()))
+
    def _update_fg_wave_status(self, idx):
        """Validate a waveform point list and show point count or an error."""
        if not hasattr(self, "_fg_wave_rows") or idx >= len(self._fg_wave_rows):
@@ -3921,7 +3978,7 @@ class DAQSettingsWidget(QGroupBox):
        outer.addWidget(_scroll_wrap(container))
 
    def _build_custom_tab(self):
-       labels = ["Channel", "A =", "B =", "Expression *",
+       labels = ["Channel", "A =", "B =", "Expression",
                  "Device Name", "Units", "Selected"]
 
        grid = QGridLayout()
@@ -3985,22 +4042,6 @@ class DAQSettingsWidget(QGroupBox):
        container = QWidget()
        container.setLayout(grid)
 
-       note = QLabel(
-           "<b>* Expression reference:</b>&nbsp; "
-           "<b>A</b> = channel selected in the A dropdown. &nbsp;"
-           "<b>B</b> = channel selected in the B dropdown "
-           "(set B to <i>None</i> if not needed). &nbsp;"
-           "Operators: <b>+ &nbsp; - &nbsp; * &nbsp; / &nbsp; **</b> (or <b>^</b>). &nbsp;"
-           "Functions: <b>log &nbsp; log10 &nbsp; sqrt &nbsp; abs &nbsp; "
-           "exp &nbsp; sin &nbsp; cos &nbsp; tan</b>. &nbsp;"
-           "Only <b>A</b> and <b>B</b> may appear as variable names "
-           "\u2014 anything else is rejected on save. &nbsp;"
-           "Examples: &nbsp;<i>A + B</i> &nbsp;|&nbsp; "
-           "<i>3*A**3 + 2*A**2 + A + 5</i> &nbsp;|&nbsp; "
-           "<i>log(A)</i> &nbsp;|&nbsp; <i>1/A</i> &nbsp;|&nbsp; <i>2*A</i>"
-       )
-       note.setWordWrap(True)
-
        # ── LaTeX preview panel ──────────────────────────────────────
        preview_group = QGroupBox("Expression preview (LaTeX)")
        pv = QVBoxLayout(preview_group)
@@ -4019,7 +4060,6 @@ class DAQSettingsWidget(QGroupBox):
        outer = QVBoxLayout(self.tab_custom)
        outer.addWidget(container, 1)
        outer.addWidget(preview_group)
-       outer.addWidget(note)
 
        self._update_custom_dropdowns()
        for row in range(1, self.no_of_cus_chans + 1):
