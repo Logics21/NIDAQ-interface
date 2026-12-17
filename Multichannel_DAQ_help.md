@@ -412,27 +412,40 @@ Draws fixed reference lines on the graph: a limit, a target or a sloped line. Wi
 
 ### Gauge Adder
 
-Opens up to **5** extra live displays, each in its own window: a scrolling chart, a round dial or a big digital readout. The button is **Graph & Gauge Adder**; the window is **Gauge Adder**.
+Opens up to **5** extra live displays, each in its own window or all together in the Gauge Adder window: a scrolling chart, a round dial or a big digital readout. The button is **Graph & Gauge Adder**; the window is **Gauge Adder**.
 
 **Setting up a gauge**
 
-1. Each row is one gauge. **＋ Add Gauge** adds a row (up to 5); **✕** removes one.
+1. Each row is one gauge. **＋ Add Gauge**, under the last row, adds a row (up to 5); **✕** removes one.
 2. **Type**: **Line Chart**, **Round Dial** or **Digital**.
 3. **Channel**: any selected input, custom or counter channel. Output channels aren't offered.
    - Choosing a channel fills **Min** and **Max** from its Settings range (0–100 for custom and counter channels).
 4. **Options**:
    - Line Chart: **History (s)**, 1–600 s.
    - Round Dial: **Maj. ticks**, 2–20.
-   - Digital: none.
+   - Digital: **Decimals**, Auto or 0–5. Auto shows 3 decimals below 10, 2 below 100, 1 from 100, and none for a whole number; a fixed setting keeps the readout the same length.
 5. **Unit** (optional): show this gauge in a different unit, e.g. psi as bar. The choices come from **Settings → App Settings → Units**. The box is greyed if the channel's unit has no conversions.
    - Only the gauge is converted. Recorded data stays in the channel's own unit.
 6. Click **Open**. The gauge shows *Waiting for data…* until a Run starts.
 
+**Where gauges open**
+
+**Gauges open in**, at the bottom of the window:
+- **Separate windows** (default): each gauge in its own window.
+- **One window**: every row's gauge is shown inside the Gauge Adder window, as tiles. There is no Open/Close: adding a row adds its gauge, **✕** removes it, and changing a row's Type, Channel or Unit updates its gauge.
+  - **›** at the right edge shows the gauges in place of the rows; **‹** goes back to the rows. Each view keeps its own window size.
+  - **Move** a gauge by dragging its title bar; **resize** it by dragging its bottom-right corner. Gauges snap to an invisible grid (8 × 6). While dragging, the grid shows faintly and the landing spot is outlined: green if it fits, red if it would overlap another gauge, in which case the gauge goes back where it was.
+  - New gauges go in the first free space: Line Chart 4 × 3 cells, Round Dial 2 × 3, Digital 2 × 2. When there's no room, all gauges are re-arranged evenly so the new one shows.
+  - **Auto-arrange** (top right of the gauge view) lays every gauge out evenly, in the order of the rows.
+  - The grid always fills the window, so gauges are shares of the window: resize the window and they all scale; opening another gauge never makes the window grow.
+
+Switching to **One window** moves any open gauge windows into it and shows every row's gauge; switching to **Separate windows** closes them, and each row's **Open** shows its own.
+
 **Good to know**
 
-- **Min/Max are used only by the Round Dial.** The Line Chart scales itself; the Digital readout ignores them.
-- Min, Max, History and Maj. ticks are read **when the gauge opens**. After changing them, click **Close** then **Open**.
-- Changing **Type**, **Channel** or **Unit** closes the open gauge. Click **Open** again to show the new choice.
+- **Min/Max are used only by the Round Dial** (the ends of its scale), so they're greyed out for the Line Chart, which scales itself, and the Digital readout.
+- Changing **Min**, **Max**, **History (s)** or **Maj. ticks** updates an open gauge straight away.
+- In Separate windows mode, changing **Type**, **Channel** or **Unit** closes the open gauge. Click **Open** again to show the new choice.
 - Closing the **Gauge Adder** window closes all its gauges. The rows are kept for the next time it's opened.
 - After **Stop**, gauges keep showing the last data. **Clear Data** sends them back to *Waiting for data…*.
 - Gauges only display. They never affect acquisition or recording.

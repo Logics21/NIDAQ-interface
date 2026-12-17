@@ -33,7 +33,8 @@ from PyQt5.QtWidgets import (
    QDialog, QVBoxLayout, QHBoxLayout, QGridLayout,
    QLabel, QComboBox, QDoubleSpinBox, QPushButton,
    QScrollArea, QWidget, QSizePolicy, QSpinBox, QFrame,
-   QGroupBox, QCheckBox,
+   QGroupBox, QCheckBox, QRadioButton, QButtonGroup, QToolButton, QMenu,
+   QActionGroup,
 )
 from PyQt5.QtCore import Qt, QTimer, QRectF, QPointF, QPoint
 from PyQt5.QtGui import QPainter, QPen, QColor, QFont, QFontMetricsF, QPolygon
@@ -628,6 +629,14 @@ class LineChartGaugeWindow(QDialog):
        self._plot.setLabel('bottom', 'Time (s)')
        self._plot.getViewBox().enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
 
+       # White space above and right of the plot, and a frame on those sides,
+       # so the grid ends at a border instead of running into the edge.
+       pi = self._plot.getPlotItem()
+       pi.layout.setContentsMargins(2, 10, 14, 2)
+       for side in ('top', 'right'):
+           pi.showAxis(side)
+           pi.getAxis(side).setStyle(showValues=False, tickLength=0)
+
        self._curve = self._plot.plot(pen=mkPen(color=self._color, width=2))
        # Same large-data safeguards the main plot uses: render only what is
        # visible, downsampled — keeps long windows smooth. Wrapped because
@@ -721,10 +730,13 @@ class DigitalGaugeWindow(QDialog):
    """Large numeric readout of a single channel's latest value."""
 
    def __init__(self, channel_name: str, ch_index: int, units: _UnitView,
-                main_window, on_closed=None, parent=None):
+                main_window, on_closed=None, parent=None, decimals=None):
        super().__init__(parent,
                         Qt.Window | Qt.WindowCloseButtonHint | Qt.WindowTitleHint)
        self.setWindowTitle(f"Digital — {channel_name}")
+       # Decimal places in the readout, or None for automatic (_fmt_num:
+       # fewer decimals as the value grows).
+       self.decimals = decimals
        self.ch_index    = ch_index
        self.units       = units
        self.unit        = units.shown
@@ -742,14 +754,17 @@ class DigitalGaugeWindow(QDialog):
 
        self._value_lbl = QLabel("—")
        self._value_lbl.setAlignment(Qt.AlignCenter)
-       self._value_lbl.setStyleSheet(
-           "color: #111; font-family: Consolas, monospace; "
-           "font-size: 48px; font-weight: bold;")
+       # The readout's font follows the window (see resizeEvent), so the
+       # label itself mustn't hold the window at the big font's size.
+       self._value_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+       self._value_lbl.setMinimumSize(40, 24)
+       self._set_value_px(self.VALUE_PX_MAX)
        lay.addWidget(self._value_lbl, 1)
 
        unit_lbl = QLabel(units.shown)
        unit_lbl.setAlignment(Qt.AlignCenter)
        unit_lbl.setStyleSheet("color: #555; font-size: 18px;")
+       self._unit_lbl = unit_lbl
        lay.addWidget(unit_lbl)
 
        self._no_data_lbl = QLabel("Waiting for data…")
@@ -764,6 +779,26 @@ class DigitalGaugeWindow(QDialog):
        self._timer.timeout.connect(self._refresh)
        self._timer.start()
 
+   VALUE_PX_MAX = 48
+   VALUE_PX_MIN = 14
+
+   def _set_value_px(self, px):
+       self._value_lbl.setStyleSheet(
+           "color: #111; font-family: Consolas, monospace; "
+           f"font-size: {px}px; font-weight: bold;")
+
+   def resizeEvent(self, event):
+       # Readout as large as the space allows (up to 48 px): about 7
+       # characters across, and most of the label's height.
+       r = self._value_lbl.contentsRect()
+       px = int(min(r.height() * 0.8, r.width() / 4.5))
+       px = max(self.VALUE_PX_MIN, min(self.VALUE_PX_MAX, px))
+       self._set_value_px(px)
+       # The unit line shrinks with it (18 px beside a 48 px readout).
+       self._unit_lbl.setStyleSheet(
+           f"color: #555; font-size: {max(10, round(px * 0.375))}px;")
+       super().resizeEvent(event)
+
    def _refresh(self):
        mw = self.main_window
        has_data = (hasattr(mw, 'rings') and
@@ -774,8 +809,9 @@ class DigitalGaugeWindow(QDialog):
        if not has_data:
            return
        try:
-           v = float(mw.rb_tail(self.ch_index, 1)[-1])
-           self._value_lbl.setText(_fmt_num(self.units.apply(v)))
+           v = self.units.apply(float(mw.rb_tail(self.ch_index, 1)[-1]))
+           self._value_lbl.setText(_fmt_num(v) if self.decimals is None
+                                   else f"{v:.{self.decimals}f}")
        except Exception:
            pass
 
@@ -840,8 +876,11 @@ class GaugeRowWidget(QWidget):
    """
 
    def __init__(self, row_num: int, plot_options, default_settings,
-                No_chans: int, main_window, on_remove, parent=None):
+                No_chans: int, main_window, on_remove, host=None, parent=None):
        super().__init__(parent)
+       # Places an opened gauge: in its own window or in the shared one
+       # (GaugeAdderDialog.show_gauge / release_gauge). None: own window.
+       self._host             = host
        self._plot_options     = plot_options
        self._default_settings = default_settings
        self._No_chans         = No_chans
@@ -907,8 +946,11 @@ class GaugeRowWidget(QWidget):
            lbl.setFixedWidth(w)
            lay.addWidget(lbl)
            lay.addWidget(spin)
+           setattr(self, f"_{text.lower()}_lbl", lbl)
        self._min_spin.valueChanged.connect(self._on_range_edited)
        self._max_spin.valueChanged.connect(self._on_range_edited)
+       self._min_spin.valueChanged.connect(self._push_settings)
+       self._max_spin.valueChanged.connect(self._push_settings)
 
        # Shared fixed-width container — shows either "History (s)" (Line Chart)
        # or "Major ticks" (Round Dial). Fixed width prevents layout shift on swap.
@@ -926,6 +968,7 @@ class GaugeRowWidget(QWidget):
        self._win_spin.setToolTip("How many seconds of data history to display")
        win_inner.addWidget(self._win_lbl)
        win_inner.addWidget(self._win_spin)
+       self._win_spin.valueChanged.connect(self._push_settings)
 
        self._ticks_lbl  = QLabel("Maj. ticks")
        self._ticks_spin = QSpinBox()
@@ -935,9 +978,24 @@ class GaugeRowWidget(QWidget):
        self._ticks_spin.setToolTip("Number of major tick marks on the dial (2–20)")
        win_inner.addWidget(self._ticks_lbl)
        win_inner.addWidget(self._ticks_spin)
+       self._ticks_spin.valueChanged.connect(self._push_settings)
        # Dial controls hidden by default (Line Chart is the default type)
        self._ticks_lbl.setVisible(False)
        self._ticks_spin.setVisible(False)
+
+       # Digital: decimal places; Auto (data None) = fewer as the value grows.
+       self._dec_lbl  = QLabel("Decimals")
+       self._dec_spin = QComboBox()
+       self._dec_spin.addItem("Auto", None)
+       for n in range(6):
+           self._dec_spin.addItem(str(n), n)
+       self._dec_spin.setFixedWidth(60)
+       self._dec_spin.setToolTip(
+           "Decimal places in the readout (0–5).\n"
+           "Auto: 3 below 10, 2 below 100, 1 from 100, none for a whole number.")
+       self._dec_spin.currentIndexChanged.connect(self._push_settings)
+       win_inner.addWidget(self._dec_lbl)
+       win_inner.addWidget(self._dec_spin)
 
        lay.addWidget(self._win_container)
 
@@ -961,8 +1019,11 @@ class GaugeRowWidget(QWidget):
        rem_btn.clicked.connect(self._remove)
        lay.addWidget(rem_btn)
 
+       self._sync_type_controls()
        # Initialise spinboxes from first channel in list
+       self._built = False
        self._on_channel_changed()
+       self._built = True
 
    # ── helpers ───────────────────────────────────────────────────────────────
 
@@ -1029,9 +1090,8 @@ class GaugeRowWidget(QWidget):
            f"Show this gauge in another unit (channel unit: {unit})" if targets
            else "No other units available for this channel's unit")
        self._show_range()
-       # An open gauge still shows the old channel; close it, as a Type or
-       # Unit change does.
-       self._close_gauge()
+       # An open gauge still shows the old channel.
+       self._gauge_changed()
 
    def _units(self):
        """The _UnitView for the current channel and Unit choice."""
@@ -1064,20 +1124,80 @@ class GaugeRowWidget(QWidget):
    def _on_unit_changed(self):
        # Min/Max follow the unit, so a range typed in by hand is kept.
        self._show_range()
-       # An open gauge shows the old unit; close it, as a Type change does.
-       self._close_gauge()
+       # An open gauge shows the old unit.
+       self._gauge_changed()
 
    def _on_type_changed(self):
+       self._sync_type_controls()
+       self._gauge_changed()
+
+   def _sync_type_controls(self):
+       """Show the Options that apply to the gauge type, and grey out Min/Max
+       unless it is a Round Dial (the only type that uses them)."""
        kind     = self._type_combo.currentText()
        is_chart = kind == "Line Chart"
        is_dial  = kind == "Round Dial"
+       is_digit = kind == "Digital"
        self._win_lbl.setVisible(is_chart)
        self._win_spin.setVisible(is_chart)
        self._ticks_lbl.setVisible(is_dial)
        self._ticks_spin.setVisible(is_dial)
-       self._close_gauge()
+       self._dec_lbl.setVisible(is_digit)
+       self._dec_spin.setVisible(is_digit)
+       for w, tip in ((self._min_lbl, ""), (self._min_spin, "Gauge minimum value"),
+                      (self._max_lbl, ""), (self._max_spin, "Gauge maximum value")):
+           w.setEnabled(is_dial)
+           w.setToolTip(tip if is_dial else
+                        f"Not used by the {kind}: only the Round Dial uses "
+                        "Min and Max (the ends of its scale).")
 
    # ── gauge window lifecycle ────────────────────────────────────────────────
+
+   def _always_open(self):
+       """True in the Gauge Adder's "One window" mode, where every row's
+       gauge is shown and there is no Open/Close."""
+       return self._host is not None and self._host.gauges_always_open()
+
+   def _gauge_changed(self):
+       """Type, Channel or Unit changed: the open gauge shows the old choice.
+       Rebuild it where gauges are always shown; otherwise close it (Open
+       shows the new choice)."""
+       if not getattr(self, "_built", True):
+           return
+       if self._always_open():
+           self._open_gauge()          # closes the old one first
+       else:
+           self._close_gauge()
+
+   def _push_settings(self, *_):
+       """Min/Max, History (s) and Maj. ticks take effect on an open gauge
+       straight away."""
+       win = self._gauge_window
+       if win is None:
+           return
+       try:
+           if isinstance(win, DialGaugeWindow):
+               win._dial.update_range(self._min_spin.value(),
+                                      self._max_spin.value())
+               win._dial.MAJOR_TICKS = int(max(2, self._ticks_spin.value()))
+               win._dial.update()
+           elif isinstance(win, LineChartGaugeWindow):
+               win._win_spin.setValue(self._win_spin.value())
+           elif isinstance(win, DigitalGaugeWindow):
+               win.decimals = self._decimals()
+       except RuntimeError:
+           pass                        # gauge already deleted
+
+   def _decimals(self):
+       """The Digital readout's decimal places, None for Auto."""
+       return self._dec_spin.currentData()
+
+   def set_open_button_visible(self, yes):
+       # Keeps its space when hidden, so the columns stay under the header.
+       sp = self._open_btn.sizePolicy()
+       sp.setRetainSizeWhenHidden(True)
+       self._open_btn.setSizePolicy(sp)
+       self._open_btn.setVisible(yes)
 
    def _toggle_gauge(self):
        if self._gauge_window is None:
@@ -1115,6 +1235,7 @@ class GaugeRowWidget(QWidget):
                main_window  = self._main_window,
                on_closed    = self._on_gauge_closed,
                parent       = None,
+               decimals     = self._decimals(),
            )
        else:
            win = LineChartGaugeWindow(
@@ -1127,7 +1248,10 @@ class GaugeRowWidget(QWidget):
                parent       = None,
            )
 
-       win.show()
+       if self._host is not None:
+           self._host.show_gauge(win, self)
+       else:
+           win.show()
        self._gauge_window = win
        self._open_btn.setText("Close")
        self._open_btn.setToolTip("Close this gauge window")
@@ -1137,6 +1261,8 @@ class GaugeRowWidget(QWidget):
            # Temporarily suppress the callback to avoid double-triggering
            try:
                self._gauge_window._on_closed = None
+               if self._host is not None:
+                   self._host.release_gauge(self._gauge_window)
                self._gauge_window.close()
            except Exception:
                pass
@@ -1153,6 +1279,341 @@ class GaugeRowWidget(QWidget):
    def _remove(self):
        self._close_gauge()
        self._on_remove(self)
+
+   def is_gauge_open(self):
+       return self._gauge_window is not None
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Gauge view panel ("One window" mode)
+# ──────────────────────────────────────────────────────────────────────────────
+
+# The gauge view's invisible grid: tiles are placed and sized in whole cells,
+# and a cell is a fixed share of the view, so everything scales with the
+# window. Coarse on purpose: few, easy-to-hit positions.
+GRID_COLS, GRID_ROWS = 8, 6
+_TILE_GAP = 3                 # px between neighbouring tiles
+# Size of a newly opened tile, in cells (columns, rows).
+_DEFAULT_SPAN = {
+   "LineChartGaugeWindow": (4, 3),
+   "DialGaugeWindow":      (2, 3),
+   "DigitalGaugeWindow":   (2, 2),
+}
+
+
+def _overlaps(a, b):
+   ax, ay, aw, ah = a
+   bx, by, bw, bh = b
+   return ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah
+
+
+class _DragHandle(QWidget):
+   """Passes mouse presses, drags and releases to callbacks (in global
+   coordinates). Used for a tile's title bar (move) and its corner grip
+   (resize)."""
+
+   def __init__(self, on_press, on_move, on_release, cursor, parent=None):
+       super().__init__(parent)
+       self._cbs = (on_press, on_move, on_release)
+       self._cursor = cursor
+       self.setCursor(cursor)
+
+   def mousePressEvent(self, e):
+       if e.button() == Qt.LeftButton:
+           self._cbs[0](e.globalPos())
+           e.accept()
+
+   def mouseMoveEvent(self, e):
+       if e.buttons() & Qt.LeftButton:
+           self._cbs[1](e.globalPos())
+           e.accept()
+
+   def mouseReleaseEvent(self, e):
+       if e.button() == Qt.LeftButton:
+           self._cbs[2]()
+           e.accept()
+
+
+class _ResizeGrip(_DragHandle):
+   """The corner grip: three short diagonal lines."""
+
+   def __init__(self, *cbs, parent=None):
+       super().__init__(*cbs, Qt.SizeFDiagCursor, parent)
+       self.setFixedSize(14, 14)
+       self.setToolTip("Drag to resize")
+
+   def paintEvent(self, _e):
+       p = QPainter(self)
+       p.setPen(QPen(QColor(140, 140, 140), 1))
+       for k in (4, 8, 12):
+           p.drawLine(14 - k, 13, 13, 14 - k)
+
+
+class _GaugeTile(QFrame):
+   """One gauge in the gauge view: a title bar (drag to move), the gauge,
+   and a corner grip (drag to resize). `cells` is its (x, y, w, h) on the
+   board's grid."""
+
+   def __init__(self, gauge, board, key, cells):
+       super().__init__(board.canvas)
+       self.gauge, self.key, self.cells = gauge, key, cells
+       self.setFrameShape(QFrame.StyledPanel)
+       self.setAutoFillBackground(True)
+       lay = QVBoxLayout(self)
+       lay.setContentsMargins(4, 0, 4, 4)
+       lay.setSpacing(0)
+
+       bar = _DragHandle(lambda g: board.drag_start(self, "move", g),
+                         board.drag_move, board.drag_end, Qt.OpenHandCursor)
+       bar.setToolTip("Drag to move. The gauge snaps to the nearest grid "
+                      "position; it can't overlap another gauge.")
+       bar_l = QHBoxLayout(bar)
+       bar_l.setContentsMargins(0, 2, 0, 2)
+       title = QLabel("⠿  " + gauge.windowTitle())
+       title.setStyleSheet("color: #555; font-size: 10px;")
+       title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+       title.setAttribute(Qt.WA_TransparentForMouseEvents)
+       bar_l.addWidget(title)
+       lay.addWidget(bar)
+       lay.addWidget(gauge, 1)
+
+       self._grip = _ResizeGrip(lambda g: board.drag_start(self, "size", g),
+                                board.drag_move, board.drag_end, parent=self)
+
+   def resizeEvent(self, e):
+       super().resizeEvent(e)
+       self._grip.move(self.width() - self._grip.width() - 1,
+                       self.height() - self._grip.height() - 1)
+       self._grip.raise_()
+
+
+class _BoardCanvas(QWidget):
+   """Where the tiles live. While one is dragged it shows the grid faintly
+   and outlines where the tile would land: green if it fits, red if it
+   would overlap another (then it goes back where it was)."""
+
+   def __init__(self, board):
+       super().__init__()
+       self._board = board
+
+   def resizeEvent(self, e):
+       super().resizeEvent(e)
+       self._board.place_all()
+
+   def paintEvent(self, _e):
+       drag = self._board._drag
+       if drag is None:
+           return
+       p = QPainter(self)
+       cw, ch = self._board.cell_size()
+       p.setPen(QPen(QColor(0, 0, 0, 30), 1, Qt.DashLine))
+       for c in range(1, GRID_COLS):
+           x = int(round(c * cw))
+           p.drawLine(x, 0, x, self.height())
+       for r in range(1, GRID_ROWS):
+           y = int(round(r * ch))
+           p.drawLine(0, y, self.width(), y)
+       x, y, w, h = drag["target"]
+       color = QColor(39, 174, 96) if drag["ok"] else QColor(192, 57, 43)
+       p.setPen(QPen(color, 2))
+       p.drawRect(int(x * cw) + 1, int(y * ch) + 1,
+                  int(w * cw) - 2, int(h * ch) - 2)
+
+
+class GaugeBoard(QWidget):
+   """The Gauge Adder's gauge view: every open gauge as a tile on an
+   invisible GRID_COLS × GRID_ROWS grid that fills the view. Shown in place
+   of the setup rows (GaugeAdderDialog._set_view).
+
+   Tiles are moved by their title bar and resized by their corner grip,
+   snapping to whole cells; a move or resize that would overlap another
+   tile is undone. Cells are shares of the view, so resizing the window
+   scales every tile and opening one never makes the window grow.
+
+   The gauges are the same window classes used on their own, embedded as
+   child widgets: each keeps its own timer, controls and limit checkboxes.
+   A row's Open/Close adds or removes its tile; a tile reopened from the
+   same row comes back where it was."""
+
+   def __init__(self, parent=None):
+       super().__init__(parent)
+       self._tiles = []                  # [_GaugeTile]
+       self._cells = {}                  # (row, gauge class) -> (x, y, w, h)
+       self._drag = None
+       outer = QVBoxLayout(self)
+       outer.setContentsMargins(0, 0, 0, 0)
+       outer.setSpacing(4)
+       bar = QHBoxLayout()
+       hint = QLabel("Drag a gauge by its title bar to move it, or by its "
+                     "bottom-right corner to resize it.")
+       hint.setStyleSheet("color: grey; font-size: 10px;")
+       bar.addWidget(hint, 1)
+       arrange = QPushButton("Auto-arrange")
+       arrange.setToolTip("Lay every gauge out evenly, in the order of the rows.")
+       arrange.clicked.connect(self.auto_arrange)
+       bar.addWidget(arrange)
+       outer.addLayout(bar)
+       self._empty_lbl = QLabel(
+           "No gauges.\n\nClick ‹ to go back to the rows and add one.")
+       self._empty_lbl.setAlignment(Qt.AlignCenter)
+       self._empty_lbl.setStyleSheet("color: grey;")
+       outer.addWidget(self._empty_lbl, 1)
+       self.canvas = _BoardCanvas(self)
+       self.canvas.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+       outer.addWidget(self.canvas, 1)
+       self._update_empty()
+
+   def gauges(self):
+       return [t.gauge for t in self._tiles]
+
+   # ── geometry ──────────────────────────────────────────────────────────
+
+   def cell_size(self):
+       return (self.canvas.width() / GRID_COLS,
+               self.canvas.height() / GRID_ROWS)
+
+   def _place(self, tile, cells):
+       cw, ch = self.cell_size()
+       x, y, w, h = cells
+       x0, y0 = int(round(x * cw)), int(round(y * ch))
+       x1, y1 = int(round((x + w) * cw)), int(round((y + h) * ch))
+       tile.setGeometry(x0 + _TILE_GAP, y0 + _TILE_GAP,
+                        max(1, x1 - x0 - 2 * _TILE_GAP),
+                        max(1, y1 - y0 - 2 * _TILE_GAP))
+
+   def place_all(self):
+       for t in self._tiles:
+           self._place(t, t.cells)
+
+   def _fits(self, cells, ignore=None):
+       x, y, w, h = cells
+       if x < 0 or y < 0 or x + w > GRID_COLS or y + h > GRID_ROWS:
+           return False
+       return not any(_overlaps(cells, t.cells)
+                      for t in self._tiles if t is not ignore)
+
+   def _free_spot(self, w, h):
+       """First free (x, y, w, h) for a w × h tile, top-left first, else for
+       a 2 × 2 one; None when even that doesn't fit."""
+       for sw, sh in ((w, h), (2, 2)):
+           for y in range(GRID_ROWS - sh + 1):
+               for x in range(GRID_COLS - sw + 1):
+                   if self._fits((x, y, sw, sh)):
+                       return (x, y, sw, sh)
+       return None
+
+   # Set by the Gauge Adder: the row ids in row order, so auto_arrange
+   # lays tiles out in the same order as the rows.
+   order_keys = None
+
+   def auto_arrange(self):
+       """Every tile laid out evenly: one row of tiles for up to two, else
+       rows of up to three, each row split across the full width."""
+       n = len(self._tiles)
+       if not n:
+           return
+       if self.order_keys is not None:
+           rank = {k: i for i, k in enumerate(self.order_keys())}
+           self._tiles.sort(key=lambda t: rank.get(t.key[0], len(rank)))
+       per_row = 2 if n <= 2 else 3
+       nrows = -(-n // per_row)
+       # Spread evenly: e.g. 5 tiles -> 3 on top, 2 below.
+       counts = [n // nrows + (1 if i < n % nrows else 0) for i in range(nrows)]
+       h = max(1, GRID_ROWS // nrows)
+       tiles = iter(self._tiles)
+       for r, k in enumerate(counts):
+           x = 0
+           for j in range(k):
+               w = GRID_COLS // k + (1 if j < GRID_COLS % k else 0)
+               t = next(tiles)
+               t.cells = (x, r * h, w, h)
+               self._cells[t.key] = t.cells
+               x += w
+       self.place_all()
+
+   # ── add / remove ──────────────────────────────────────────────────────
+
+   def add_gauge(self, gauge, row=None):
+       kind = type(gauge).__name__
+       key = (id(row), kind)
+       cells = self._cells.get(key)
+       if cells is None or not self._fits(cells):
+           cells = self._free_spot(*_DEFAULT_SPAN.get(kind, (2, 2)))
+       full = cells is None            # no room: re-arrange everything below
+       if full:
+           cells = (0, 0, 1, 1)
+       self._cells[key] = cells
+
+       gauge.setWindowFlags(Qt.Widget)
+       # The dial draws to fit its space, so it may go smaller than in its
+       # own window.
+       if hasattr(gauge, "_dial"):
+           gauge._dial.setMinimumSize(60, 60)
+       gauge.setMinimumSize(0, 0)
+       # Esc inside a tile would hide the gauge (QDialog.reject) and leave an
+       # empty frame; a tile is closed from its row.
+       gauge.reject = lambda: None
+       tile = _GaugeTile(gauge, self, key, cells)
+       self._tiles.append(tile)
+       self._place(tile, cells)
+       tile.show()
+       gauge.show()
+       if full:
+           self.auto_arrange()
+       self._update_empty()
+
+   def remove_gauge(self, gauge):
+       for i, tile in enumerate(self._tiles):
+           if tile.gauge is gauge:
+               del self._tiles[i]
+               tile.hide()
+               tile.deleteLater()      # deletes the gauge with it
+               break
+       self._update_empty()
+
+   def _update_empty(self):
+       self._empty_lbl.setVisible(not self._tiles)
+       self.canvas.setVisible(bool(self._tiles))
+
+   # ── dragging ──────────────────────────────────────────────────────────
+
+   def drag_start(self, tile, mode, gpos):
+       tile.raise_()
+       self._drag = {"tile": tile, "mode": mode, "press": gpos,
+                     "start": tile.cells, "target": tile.cells, "ok": True}
+       self.canvas.update()
+
+   def drag_move(self, gpos):
+       d = self._drag
+       if d is None:
+           return
+       cw, ch = self.cell_size()
+       dx = round((gpos.x() - d["press"].x()) / cw)
+       dy = round((gpos.y() - d["press"].y()) / ch)
+       x, y, w, h = d["start"]
+       if d["mode"] == "move":
+           x = min(max(0, x + dx), GRID_COLS - w)
+           y = min(max(0, y + dy), GRID_ROWS - h)
+       else:
+           w = min(max(1, w + dx), GRID_COLS - x)
+           h = min(max(1, h + dy), GRID_ROWS - y)
+       target = (x, y, w, h)
+       if target != d["target"]:
+           d["target"] = target
+           d["ok"] = self._fits(target, ignore=d["tile"])
+           self._place(d["tile"], target)
+           self.canvas.update()
+
+   def drag_end(self):
+       d, self._drag = self._drag, None
+       if d is None:
+           return
+       tile = d["tile"]
+       if d["ok"]:
+           tile.cells = d["target"]
+           self._cells[tile.key] = tile.cells
+       self._place(tile, tile.cells)
+       self.canvas.update()
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1190,6 +1651,8 @@ class GaugeAdderDialog(QDialog):
        self._default_settings = default_settings
        self._No_chans         = No_chans
        self._rows: list       = []
+       self._gauge_view       = False     # True: the gauge panel is showing
+       self._view_sizes       = {}        # window size per view, to restore
 
        self._build_ui()
        # As narrow as the fixed columns allow; wider only stretches Channel.
@@ -1198,9 +1661,33 @@ class GaugeAdderDialog(QDialog):
    # ── UI ────────────────────────────────────────────────────────────────────
 
    def _build_ui(self):
-       outer = QVBoxLayout(self)
-       outer.setContentsMargins(10, 10, 10, 10)
+       # Setup rows | ›/‹ toggle | gauge view. In "One window" mode the toggle
+       # swaps the rows for the gauge view and back; in "Separate windows"
+       # mode only the rows show.
+       main = QHBoxLayout(self)
+       main.setContentsMargins(10, 10, 10, 10)
+       main.setSpacing(6)
+       self._setup_panel = QWidget()
+       outer = QVBoxLayout(self._setup_panel)
+       outer.setContentsMargins(0, 0, 0, 0)
        outer.setSpacing(8)
+       main.addWidget(self._setup_panel, 1)
+
+       self._view_btn = QPushButton("›")
+       self._view_btn.setFixedWidth(22)
+       f = self._view_btn.font()
+       f.setPointSizeF(f.pointSizeF() * 1.8)
+       f.setBold(True)
+       self._view_btn.setFont(f)
+       self._view_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+       self._view_btn.clicked.connect(lambda: self._set_view(not self._gauge_view))
+       self._view_btn.setVisible(False)
+       main.addWidget(self._view_btn)
+
+       self._board = GaugeBoard()
+       self._board.order_keys = lambda: [id(r) for r in self._rows]
+       self._board.setVisible(False)
+       main.addWidget(self._board, 1)
 
        # Column header row — laid out from the same _COLUMNS table as each
        # GaugeRowWidget, so the columns line up at any window width.
@@ -1232,6 +1719,18 @@ class GaugeAdderDialog(QDialog):
        self._rows_layout    = QVBoxLayout(self._rows_container)
        self._rows_layout.setContentsMargins(0, 0, 0, 0)
        self._rows_layout.setSpacing(2)
+       # "＋ Add Gauge" sits under the last row (rows are inserted above it).
+       add_row = QHBoxLayout()
+       add_row.setContentsMargins(_COLUMNS[0][1] + _ROW_SPACING, 2, 0, 0)
+       self._add_btn = QPushButton("＋  Add Gauge")
+       self._add_btn.setFixedWidth(120)
+       self._add_btn.setToolTip("Add another gauge row")
+       self._add_btn.clicked.connect(self._add_row)
+       add_row.addWidget(self._add_btn)
+       add_row.addStretch()
+       self._add_row_widget = QWidget()
+       self._add_row_widget.setLayout(add_row)
+       self._rows_layout.addWidget(self._add_row_widget)
        self._rows_layout.addStretch(1)          # pushes rows to the top
 
        scroll = QScrollArea()
@@ -1252,10 +1751,19 @@ class GaugeAdderDialog(QDialog):
 
        # Bottom toolbar
        bot = QHBoxLayout()
-       self._add_btn = QPushButton("＋  Add Gauge")
-       self._add_btn.setFixedWidth(120)
-       self._add_btn.clicked.connect(self._add_row)
-       bot.addWidget(self._add_btn)
+       bot.addWidget(QLabel("Gauges open in:"))
+       self._mode_group = QButtonGroup(self)
+       self._separate_radio = QRadioButton("Separate windows")
+       self._separate_radio.setToolTip("Each gauge opens in its own window.")
+       self._single_radio = QRadioButton("One window")
+       self._single_radio.setToolTip(
+           "Every row's gauge is shown inside this window (no Open/Close).\n"
+           "› at the right shows them in place of these rows; ‹ comes back.")
+       for i, rb in enumerate((self._separate_radio, self._single_radio)):
+           self._mode_group.addButton(rb, i)
+           bot.addWidget(rb)
+       self._separate_radio.setChecked(True)
+       self._mode_group.buttonClicked.connect(self._on_mode_changed)
        bot.addStretch()
        self._count_lbl = QLabel()
        self._count_lbl.setStyleSheet("color: grey; font-size: 10px;")
@@ -1277,11 +1785,16 @@ class GaugeAdderDialog(QDialog):
            No_chans         = self._No_chans,
            main_window      = self._main_window,
            on_remove        = self._remove_row,
+           host             = self,
            parent           = self._rows_container,
        )
        self._rows.append(row)
        # Insert before the trailing stretch item
        self._rows_layout.insertWidget(len(self._rows) - 1, row)
+       single = self._single_window()
+       row.set_open_button_visible(not single)
+       if single:
+           row._open_gauge()
        self._update_toolbar()
        self._fit_height()
 
@@ -1300,25 +1813,102 @@ class GaugeAdderDialog(QDialog):
    def _update_toolbar(self):
        n       = len(self._rows)
        at_max  = n >= self.MAX_GAUGES
-       self._add_btn.setEnabled(not at_max)
-       self._add_btn.setToolTip(
-           f"Maximum of {self.MAX_GAUGES} gauges reached" if at_max else ""
-       )
+       # At the limit the button goes; the count below says why.
+       self._add_row_widget.setVisible(not at_max)
        self._count_lbl.setText(f"{n} / {self.MAX_GAUGES} gauges")
 
    def _fit_height(self):
        """Resize the dialog to neatly fit the current number of rows."""
        n     = max(1, len(self._rows))
        row_h = 42
-       h     = min(120 + n * row_h, 420)
-       self.resize(self.width(), h)
+       add_h = 0 if n >= self.MAX_GAUGES else 34     # the "＋ Add Gauge" row
+       h     = min(120 + add_h + n * row_h, 460)
+       if self._gauge_view:
+           # Rows aren't showing; apply it when they are.
+           old = self._view_sizes.get("setup")
+           self._view_sizes["setup"] = (old[0] if old else self.width(), h)
+       else:
+           self.resize(self.width(), h)
+
+   # ── where gauges open ─────────────────────────────────────────────────────
+
+   def _single_window(self):
+       return self._single_radio.isChecked()
+
+   def show_gauge(self, win, row=None):
+       """Called by a row with its new gauge: own window, or a tile here."""
+       if not self._single_window():
+           win.show()
+           return
+       self._board.add_gauge(win, row)
+       self._update_view_btn()
+
+   def release_gauge(self, win):
+       """Called by a row before it closes its gauge."""
+       self._board.remove_gauge(win)
+       self._update_view_btn()
+
+   def gauges_always_open(self):
+       """Rows ask this: in "One window" mode every row's gauge is shown."""
+       return self._single_window()
+
+   def _on_mode_changed(self, *_):
+       """One window: show every row's gauge here (moving any open windows
+       in). Separate windows: close them; each row's Open shows its own."""
+       single = self._single_window()
+       if not single:
+           self._set_view(False)
+       for r in self._rows:
+           r._close_gauge()
+           r.set_open_button_visible(not single)
+       if single:
+           for r in self._rows:
+               r._open_gauge()
+       self._view_btn.setVisible(single)
+       self._update_view_btn()
+
+   def _update_view_btn(self):
+       n = len(self._board.gauges())
+       self._view_btn.setToolTip(
+           "Back to the gauge rows" if self._gauge_view
+           else f"Show the gauges ({n})")
+
+   def _set_view(self, gauges: bool):
+       """Show the gauge view (True) or the setup rows (False) in this
+       window, keeping each view's own window size."""
+       if gauges == self._gauge_view:
+           return
+       old = "gauges" if self._gauge_view else "setup"
+       self._view_sizes[old] = (self.width(), self.height())
+       self._gauge_view = gauges
+       self._setup_panel.setVisible(not gauges)
+       self._board.setVisible(gauges)
+       self._view_btn.setText("‹" if gauges else "›")
+       self._update_view_btn()
+       self.layout().activate()
+       new = "gauges" if gauges else "setup"
+       w, h = self._view_sizes.get(new, (0, 0))
+       if gauges and new not in self._view_sizes:
+           w, h = 900, 640
+       hint = self.minimumSizeHint()
+       self.resize(max(w, hint.width()), max(h, hint.height()))
 
    # ── cleanup ───────────────────────────────────────────────────────────────
 
+   def showEvent(self, event):
+       # Reopened after a close (which closes every gauge): in "One window"
+       # mode every row's gauge is shown again.
+       super().showEvent(event)
+       if self._single_window():
+           for r in self._rows:
+               if not r.is_gauge_open():
+                   r._open_gauge()
+
    def closeEvent(self, event):
-       """Close all open gauge windows when the dialog is closed."""
+       """Close all open gauges when the dialog is closed."""
        for row in self._rows:
            row._close_gauge()
+       self._set_view(False)        # reopens on the rows, not an empty view
        super().closeEvent(event)
 
 
