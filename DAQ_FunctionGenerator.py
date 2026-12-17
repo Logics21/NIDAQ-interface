@@ -27,6 +27,16 @@ SW_RATE    = 200
 SW_MIN_PTS = 10
 
 
+def _pts(n):
+    """Samples per cycle for display: 2048 -> '2,048', 3.91 -> '3.91'."""
+    return f"{n:,.0f}" if n >= 100 else f"{n:.3g}"
+
+
+def _rate(sr):
+    """A sample rate for display: 1000000 -> '1,000,000', 1024.5 -> '1024.5'."""
+    return f"{sr:,.0f}" if float(sr).is_integer() else f"{sr:g}"
+
+
 class _HwTimingUnavailable(Exception):
     """Hardware-timed AO could not be started, so the software path should try.
 
@@ -497,6 +507,12 @@ class FunctionGeneratorDialog(QDialog):
        self._sweep_widget.setVisible(False)
        freq_vbox.addWidget(self._sweep_widget)
 
+       # What the output will really be at the AO sample rate: the frequency
+       # after rounding to whole samples per cycle, and how many samples each
+       # cycle gets. Updated as the frequency fields change.
+       self._freq_info_label = QLabel("")
+       freq_vbox.addWidget(self._freq_info_label)
+
        # ---- DC level slider (shown only for the DC waveform) ----
        # Lives in the space the frequency controls occupy, which is free when
        # DC is selected, so showing it doesn't resize the dialog.
@@ -562,6 +578,9 @@ class FunctionGeneratorDialog(QDialog):
        self.dc_offset_entry.textChanged.connect(self._on_dc_text_changed)
        self.dc_offset_entry.textChanged.connect(self._check_output_range)
        self.amplitude_entry.textChanged.connect(self._check_output_range)
+       for e in (self.frequency_entry, self.sweep_f1_entry, self.sweep_f2_entry):
+           e.textChanged.connect(self._check_frequency)
+       self.multiplier_var.buttonClicked.connect(self._check_frequency)
        self.dc_offset_entry.editingFinished.connect(self._on_dc_editing_finished)
        self._update_dc_slider_range()
 
@@ -707,6 +726,7 @@ class FunctionGeneratorDialog(QDialog):
        # Custom + time(ms): the period comes from the points → lock Frequency.
        self._sync_custom_freq_field()
        self._check_output_range()
+       self._check_frequency()
 
    # ------------------------------------------------------------------
    # Out-of-range warning on Amplitude / DC Offset
@@ -759,6 +779,202 @@ class FunctionGeneratorDialog(QDialog):
            else:
                entry.setPalette(QPalette())   # back to the inherited colours
                entry.setToolTip("")
+
+   # ------------------------------------------------------------------
+   # Frequency vs. AO sample rate
+   # ------------------------------------------------------------------
+
+   _FREQ_WARN_BG  = "#fad7a0"   # light orange: coarse / shifted
+   _FREQ_WARN_FG  = "#b9770e"
+   _FREQ_BAD_FG   = "#c0392b"
+   _FREQ_INFO_FG  = "#606060"
+   _COARSE_PTS    = 10          # fewer samples per cycle than this looks stepped
+
+   def _device_ao_caps(self, dev):
+       """(hardware clock supported, max AO rate or None) for `dev`, cached:
+       the driver query is too slow to repeat on every keystroke. A failed
+       query (no driver, simulated or missing device) reads as a hardware
+       clock with no known limit -- the same assumption the start path makes."""
+       cache = self.__dict__.setdefault("_ao_caps_cache", {})
+       if dev not in cache:
+           hw, mx = True, None
+           try:
+               d = nidaqmx.system.Device(dev)
+               try:
+                   hw = bool(d.ao_samp_clk_supported)
+               except Exception:
+                   pass
+               try:
+                   mx = float(d.ao_max_rate) or None
+               except Exception:
+                   pass
+           except Exception:
+               pass
+           cache[dev] = (hw, mx)
+       return cache[dev]
+
+   def _effective_ao_rate(self, idx):
+       """(rate, why) the output of AO row `idx` will really be sampled at:
+       the AO sample rate, or the software-timed rate when the card has no
+       output clock or can't run the AO rate. `why` is '' for the normal
+       hardware-timed case, else a short reason."""
+       sr = self._resolve_ao_sample_rate()
+       hw, mx = self._device_ao_caps(self._chan_device(idx))
+       if not hw:
+           return min(SW_RATE, sr), "software-timed: this card has no output clock"
+       if mx and sr > mx * (1 + 1e-9):
+           return (min(SW_RATE, sr),
+                   f"software-timed: {_rate(sr)} S/s is above this card's "
+                   f"{_rate(mx)} S/s maximum")
+       return sr, ""
+
+   @staticmethod
+   def _paint_entry(entry, bg, tip):
+       """Light background `bg` (None: inherited colours) and tooltip."""
+       if bg:
+           pal = entry.palette()
+           pal.setColor(QPalette.Base, QColor(bg))
+           entry.setPalette(pal)
+       else:
+           entry.setPalette(QPalette())
+       entry.setToolTip(tip)
+
+   def _check_frequency(self, *_args):
+       """Show what frequency will really come out and warn when the AO
+       sample rate can't draw it: orange when a cycle gets only a few samples
+       (stepped shape, frequency shifted by the rounding to whole samples per
+       cycle), red at or past half the sample rate, where a sine goes flat
+       and everything else aliases or turns into a constant."""
+       if not hasattr(self, "_freq_info_label"):
+           return
+       label = self._freq_info_label
+       wt = self.waveform_type_var.currentText()
+       sweeping = (self.sweep_checkbox.isChecked()
+                   and wt in ("Sine", "Square", "Triangular", "Sawtooth"))
+       for e in (self.frequency_entry, self.sweep_f1_entry, self.sweep_f2_entry):
+           # The frequency field is locked (with its own tooltip) for a
+           # Custom waveform in time mode; leave that tooltip alone.
+           if e is self.frequency_entry and not e.isEnabled():
+               e.setPalette(QPalette())
+           else:
+               self._paint_entry(e, None, "")
+       if wt == "DC":
+           label.setVisible(False)
+           return
+       label.setVisible(True)
+
+       sr, why = self._effective_ao_rate(self._current_ch)
+       nominal = self._resolve_ao_sample_rate()
+       rate_txt = f"{_rate(sr)} S/s" + (", software-timed" if why else "")
+       level = 0                       # 0 ok, 1 warn, 2 bad
+       nyq = sr / 2.0
+       hw_ok, mx = self._device_ao_caps(self._chan_device(self._current_ch))
+       if not hw_ok:
+           advice = ("This card has no output clock, so it is updated by "
+                     "software at about {} S/s; use a lower frequency or a "
+                     "card with an output clock.".format(SW_RATE))
+       elif why:
+           advice = (f"Lower AO Sample Rate (Hz) in DAQ Settings → Expert to "
+                     f"{_rate(mx)} S/s or less so the card's own clock is used.")
+       else:
+           advice = ("Raise AO Sample Rate (Hz) in DAQ Settings → Expert, "
+                     "or lower the frequency.")
+
+       if sweeping:
+           worst = []
+           for e in (self.sweep_f1_entry, self.sweep_f2_entry):
+               try:
+                   f = float(e.text())
+               except (TypeError, ValueError):
+                   continue
+               if f <= 0:
+                   continue
+               ppc = sr / f
+               if f >= nyq:
+                   lv, tip = 2, (
+                       f"{f:g} Hz is at or above half the sample rate "
+                       f"({nyq:g} Hz at {_rate(sr)} S/s).\nThe sweep can't be drawn "
+                       f"there: the output folds back to lower frequencies, so "
+                       f"it looks as if the sweep turns around early.\n{advice}")
+               elif ppc < self._COARSE_PTS:
+                   lv, tip = 1, (
+                       f"At {_rate(sr)} S/s, {f:g} Hz gets only {ppc:.3g} samples "
+                       f"per cycle, so that end of the sweep is coarse and "
+                       f"stepped.\n{advice}")
+               else:
+                   lv, tip = 0, ""
+               if lv:
+                   self._paint_entry(e, self._OUT_OF_RANGE_BG if lv == 2
+                                     else self._FREQ_WARN_BG, tip)
+               level = max(level, lv)
+               worst.append(f)
+           if worst:
+               fmax = max(worst)
+               text = (f"Highest frequency {fmax:g} Hz: {_pts(sr / fmax)} samples "
+                       f"per cycle (limit {nyq:g} Hz at {rate_txt})")
+           else:
+               text = f"Sample rate: {rate_txt}"
+       else:
+           try:
+               f = float(self.frequency_entry.text()) * (
+                   self.multiplier_var.checkedId() or 1)
+           except (TypeError, ValueError):
+               f = 0.0
+           if f <= 0:
+               text = f"Sample rate: {rate_txt}"
+           else:
+               # Same rounding as _build_waveform: whole samples per cycle at
+               # the nominal AO rate (the software path resamples that buffer
+               # without changing its timing).
+               period = max(int(round(nominal / f)), 1)
+               actual = (nominal / period
+                         if period * max(1, math.ceil(2048 / period)) <= 200_000
+                         else f)
+               ppc = sr / actual
+               shift = abs(actual - f) / f
+               if f >= nyq or ppc < 2 or (wt == "Sine" and ppc <= 2):
+                   level = 2
+                   if abs(ppc - 1) < 1e-4:
+                       result = "every sample lands on the same point of the cycle, so the output is a constant"
+                   elif wt == "Sine" and abs(ppc - 2) < 1e-4:
+                       result = "a sine is sampled only at its zero crossings, so the output is flat"
+                   else:
+                       result = "the output aliases to a lower frequency and loses its shape"
+                   tip = (f"{f:g} Hz is at or above half the sample rate "
+                          f"({nyq:g} Hz at {_rate(sr)} S/s): {result}.\n"
+                          f"{advice}")
+               elif ppc < self._COARSE_PTS or shift > 0.01:
+                   level = 1
+                   parts = []
+                   if ppc < self._COARSE_PTS:
+                       parts.append(f"each cycle gets only {ppc:.3g} samples, "
+                                    f"so the shape is coarse and stepped")
+                   if shift > 0.01:
+                       parts.append(f"a cycle has to be a whole number of "
+                                    f"samples, so the output is {actual:.4g} Hz, "
+                                    f"not {f:g} Hz")
+                   tip = (f"At {_rate(sr)} S/s " + "; ".join(parts) + ".\n"
+                          + advice)
+               else:
+                   tip = ""
+               if level and self.frequency_entry.isEnabled():
+                   self._paint_entry(self.frequency_entry,
+                                     self._OUT_OF_RANGE_BG if level == 2
+                                     else self._FREQ_WARN_BG, tip)
+               text = (f"Actual output: {actual:.4g} Hz ({_pts(ppc)} samples "
+                       f"per cycle at {rate_txt})")
+       if why and level < 1:
+           level = 1
+       color = (self._FREQ_BAD_FG, self._FREQ_WARN_FG, self._FREQ_INFO_FG)[
+           {2: 0, 1: 1, 0: 2}[level]]
+       label.setText(text)
+       label.setStyleSheet(f"color: {color};")
+       label.setToolTip(
+           (f"Running {why}.\n\n" if why else "") +
+           "The function generator writes the waveform at the AO sample rate "
+           "(DAQ Settings → Expert → AO Sample Rate).\nA cycle must fit a "
+           "whole number of samples, and nothing at or above half the rate "
+           "can be drawn.")
 
    # ------------------------------------------------------------------
    # DC level: entry <-> slider sync (applied at next start)
@@ -1526,8 +1742,45 @@ class FunctionGeneratorDialog(QDialog):
                # through rather than leaving the user with nothing.
                print(f"Function generator: hardware-timed AO unavailable "
                      f"({e}); falling back to software-timed.")
+               self._warn_sw_fallback(active, ao_sample_rate, str(e))
        self._rebuild_sw(active, padded, ao_sample_rate)
        self._arm_once_hold(once_passes)
+
+   def _warn_sw_fallback(self, active, ao_sample_rate, reason):
+       """Tell the user, in a window rather than only the Log, that the card
+       refused hardware-timed output and the much slower software path is
+       running instead. Non-modal, since this runs inside a task rebuild
+       (sometimes from a timer), and shown once per rate and reason so a
+       rebuild loop doesn't stack windows."""
+       key = (ao_sample_rate, reason)
+       shown = self.__dict__.setdefault("_sw_fallback_warned", set())
+       if key in shown:
+           return
+       shown.add(key)
+       too_fast = []
+       for dev in sorted({self._chan_device(i) for i in active}):
+           mx = self._device_ao_caps(dev)[1]
+           if mx and mx < ao_sample_rate:
+               too_fast.append(f"{dev}: at most {_rate(mx)} S/s")
+       box = QMessageBox(self)
+       box.setIcon(QMessageBox.Warning)
+       box.setWindowTitle("Function Generator: Software-Timed Output")
+       box.setText(
+           f"The card refused hardware-timed output at {_rate(ao_sample_rate)} S/s, "
+           f"so the output is running software-timed at about {SW_RATE} S/s "
+           f"instead.\n\nThat only draws waveforms faithfully up to about "
+           f"{SW_RATE // SW_MIN_PTS} Hz.")
+       info = ("Set AO Sample Rate (Hz) in DAQ Settings → Expert to a rate "
+               "the card supports, then start again.")
+       if too_fast:
+           info = ("The AO sample rate is above the card's maximum ("
+                   + "; ".join(too_fast) + ").\n\n" + info)
+       box.setInformativeText(info)
+       box.setDetailedText(f"Driver message: {reason}")
+       box.setWindowModality(Qt.NonModal)
+       box.setAttribute(Qt.WA_DeleteOnClose)
+       box.show()
+       self._sw_fallback_box = box
 
    _SHARED_BUF_MAX = 2_000_000    # samples per channel in one shared buffer
 

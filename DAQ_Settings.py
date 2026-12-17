@@ -4676,7 +4676,8 @@ class DAQSettingsWidget(QGroupBox):
        self.ao_sample_rate_entry.setToolTip(
            "Output clock rate for the function generator.\n"
            "Only applies to hardware-timed AO devices (e.g. USB-6211, PCIe-6321).\n"
-           "Ignored on on-demand AO devices such as the USB-6009 and USB-6003."
+           "Ignored on on-demand AO devices such as the USB-6009 and USB-6003.\n"
+           "Checked against the output cards' maximum when you Save."
        )
        sg.addWidget(self.ao_sample_rate_entry, 1, 1)
 
@@ -6052,6 +6053,60 @@ class DAQSettingsWidget(QGroupBox):
        self.sample_rate_entry.setText(str(lowered))
        return True
 
+   def _confirm_ao_rate(self, data_out):
+       """Check the AO sample rate against the output cards' maximum.
+
+       The function generator runs every output at this one rate. A card asked
+       for more than it can do refuses, and the generator then falls back to
+       a software-timed output of about 200 S/s, so it is caught here instead.
+       Only cards with an output clock count (on-demand cards such as the
+       USB-6009 ignore the rate). The user chooses: lower the rate to the
+       slowest card's maximum, or cancel the save. True to go on saving.
+       """
+       if nidaqmx is None:
+           return True
+       try:
+           rate = float(self.ao_sample_rate_entry.text())
+       except (TypeError, ValueError):
+           return True     # not a number — the generator falls back on its own
+       limits = {}
+       for row in data_out:
+           dev = str(row.get('DAQ') or '').strip()
+           if not dev or dev.lower() == 'nan' or dev in limits:
+               continue
+           limits[dev] = None
+           try:
+               d = Device(dev)
+               if bool(d.ao_samp_clk_supported):
+                   limits[dev] = float(d.ao_max_rate) or None
+           except Exception:
+               pass        # no such device / no driver: nothing to check
+       known = {d: m for d, m in limits.items() if m}
+       if not known or rate <= min(known.values()):
+           return True
+       limit = min(known.values())
+       lowered = int(_math.floor(limit))
+       slow = ", ".join(f"{d} (max {_fmt_num(m)} Hz)"
+                        for d, m in sorted(known.items()) if m < rate)
+       box = QMessageBox(self)
+       box.setIcon(QMessageBox.Warning)
+       box.setWindowTitle("AO Sample Rate Too High")
+       box.setText(
+           f"The AO sample rate is {_fmt_num(rate)} Hz, which is faster than "
+           f"these output cards can run: {slow}.")
+       box.setInformativeText(
+           "At a rate the card can't run, the function generator falls back "
+           "to software timing (about 200 S/s), which only draws waveforms "
+           "faithfully up to about 20 Hz.")
+       lower_btn = box.addButton(f"Lower to {lowered} Hz", QMessageBox.AcceptRole)
+       box.addButton(QMessageBox.Cancel)
+       box.setDefaultButton(lower_btn)
+       box.exec_()
+       if box.clickedButton() is not lower_btn:
+           return False
+       self.ao_sample_rate_entry.setText(str(lowered))
+       return True
+
    def save_settings(self, *args, path=None):
        # `*args` absorbs the bool passed by QPushButton.clicked. `path` lets
        # Save As target an arbitrary file; default is the working settings file.
@@ -6288,6 +6343,8 @@ class DAQSettingsWidget(QGroupBox):
        # The AI rate has to fit the hardware with every readback channel added.
        # May lower the rate entry (the user's choice) before it is saved below.
        if not self._confirm_ai_rate(data_in, data_out):
+           return
+       if not self._confirm_ao_rate(data_out):
            return
 
        # ── Expert settings ──────────────────────────────────────────
