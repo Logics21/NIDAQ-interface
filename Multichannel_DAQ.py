@@ -113,7 +113,7 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QH
                              QSpinBox, QDoubleSpinBox, QTabWidget, QFileDialog,
                              QGridLayout, QSizePolicy, QDialog, QDialogButtonBox, QGraphicsOpacityEffect,
                              QMessageBox, QTextEdit, QAction,
-                             QTabBar, QStylePainter, QStyleOptionTab, QStyle)
+                             QTabBar, QStylePainter, QStyleOptionTab, QStyle, QWhatsThis)
 from PyQt5.QtCore import (Qt, QTimer, QObject, QEvent, pyqtSignal, QRectF, QLocale,
                           QProcess, QPointF, QSize)
 from PyQt5.QtGui import (QColor, QPalette, QPainter, QDoubleValidator, QFont,
@@ -972,6 +972,35 @@ def load_app_bar_visibility(path=None):
     return vis
 
 
+class _SettingsDialog(QDialog):
+    """The Settings dialog, whose title-bar "?" opens the Settings help.
+
+    Qt turns a click on that button into What's This mode (a "?" cursor that
+    shows per-widget hints, which this app doesn't provide). The click is
+    caught here instead and opens the guide, so the in-window "?" isn't
+    needed in this dialog."""
+
+    def __init__(self, parent, on_help):
+        super().__init__(parent)
+        # Asked for explicitly: the app turns the "?" off by default.
+        self.setWindowFlag(Qt.WindowContextHelpButtonHint, True)
+        self._on_help = on_help
+
+    def event(self, e):
+        if e.type() == QEvent.EnterWhatsThisMode:
+            QWhatsThis.leaveWhatsThisMode()
+            # Qt sends this to every open window; only the one whose "?" was
+            # clicked (the active one) answers. Checked after this event
+            # returns, so the activation is processed and the help opens on top.
+            QTimer.singleShot(0, self._help_if_active)
+            return True
+        return super().event(e)
+
+    def _help_if_active(self):
+        if self.isActiveWindow():
+            self._on_help()
+
+
 def _exec_settings_dialog(parent, on_saved, load_path=None):
     """Open the DAQ Settings dialog modally, calling `on_saved` on each save.
 
@@ -979,11 +1008,12 @@ def _exec_settings_dialog(parent, on_saved, load_path=None):
     on screen, exactly as Settings' own Load Settings button does: nothing is
     active until the user clicks Save Settings.
     """
-    dlg = QDialog(parent)
+    dlg = _SettingsDialog(parent, lambda: widget._open_help())
     dlg.setWindowTitle("DAQ Settings")
     dlg.resize(1200, 680)
     layout = QVBoxLayout(dlg)
     widget = DAQSettingsWidget(dlg)
+    widget.set_help_in_title_bar(True)
     widget.settings_saved.connect(on_saved)
 
     def _restart():
@@ -5544,7 +5574,7 @@ class VoltageContinuousInput(QMainWindow):
         open_ids = apps.open_app_ids()
 
         # The Function Generator keeps the AO bus while generating even with its
-        # window closed, so it is reported as holding its claims regardless.
+        # window minimized, so it is reported as holding its claims regardless.
         extra_held = set()
         fg = apps.app_dialog('function_generator')
         fg_running = fg is not None and getattr(fg, 'is_running', False)
@@ -7383,6 +7413,11 @@ class VoltageContinuousInput(QMainWindow):
 
 
 if __name__ == "__main__":
+    # No title-bar "?" on dialogs by default: Qt adds one to every dialog on
+    # Windows, where it starts a What's This mode this app has no hints for.
+    # Windows whose "?" opens a guide ask for it themselves (_SettingsDialog,
+    # DAQ_AppBase.AOTestDialog).
+    QApplication.setAttribute(Qt.AA_DisableWindowContextHelpButton)
     app = QApplication(sys.argv)
     app.setStyle('Fusion')
     # Recolour the chrome before any widget is built, so nothing is created

@@ -250,8 +250,14 @@ class FunctionGeneratorDialog(QDialog):
        self._ao_sample_rate         = ao_sample_rate
 
        self.setWindowTitle("Function Generator")
-       # No "?" in the title bar (it does nothing here), as in DAQ_AppBase.
-       self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
+       # Title bar: Minimize and ✕ only. Minimize so the window can be put
+       # away while channels keep generating (✕ is refused then, see
+       # closeEvent); no "?", which does nothing here; no Maximize, since the
+       # window has a fixed size.
+       self.setWindowFlags(Qt.Window | Qt.WindowTitleHint
+                           | Qt.WindowSystemMenuHint
+                           | Qt.WindowMinimizeButtonHint
+                           | Qt.WindowCloseButtonHint)
 
        n = max(1, len(default_settings_output))
        self._ch_states: list[_ChannelState] = [_ChannelState() for _ in range(n)]
@@ -555,9 +561,6 @@ class FunctionGeneratorDialog(QDialog):
        self.stop_all_button.clicked.connect(self._stop_all)
        self.stop_all_button.setVisible(False)
 
-       close_button = QPushButton("Close")
-       close_button.clicked.connect(self.close)
-
        btn_container = QWidget()
        btn_layout = QHBoxLayout(btn_container)
        # Top margin: a gap between the fields above and the buttons.
@@ -565,7 +568,6 @@ class FunctionGeneratorDialog(QDialog):
        btn_layout.addWidget(self.start_button)
        btn_layout.addWidget(self.stop_button)
        btn_layout.addWidget(self.stop_all_button)
-       btn_layout.addWidget(close_button)
        layout.addWidget(btn_container, r + 4, 0, 1, 5)
 
        # Fit the height now, while the frequency row (the tallest of the
@@ -2222,7 +2224,25 @@ class FunctionGeneratorDialog(QDialog):
    # Close
    # ------------------------------------------------------------------
 
+   def reject(self):
+       # Esc. Refused without a message while generating, like ✕ below.
+       if self.is_running:
+           return
+       super().reject()
+
    def closeEvent(self, event):
+       # While a channel is generating the window can be minimized but not
+       # closed, so running outputs are never left without a visible way to
+       # stop them. (App shutdown stops the outputs first, so it isn't held.)
+       if self.is_running:
+           event.ignore()
+           msg = ("A channel is still generating. Stop it (Stop or Stop All) "
+                  "before closing, or minimize the window to keep it running.")
+           if self._ct_locked:
+               msg = ("Custom Triggers is driving the outputs. Stop it there "
+                      "before closing, or minimize this window.")
+           QMessageBox.information(self, "Function Generator", msg)
+           return
        if self.parent() is None:
            self.safe_close_ao()
            QApplication.instance().quit()

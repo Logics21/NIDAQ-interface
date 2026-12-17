@@ -1555,7 +1555,10 @@ class DAQSettingsWidget(QGroupBox):
                                   "what Save checks, and troubleshooting.\n"
                                   "Opens at the section for the tab you are on.")
        header_row.addWidget(self.help_label)
-       root.addLayout(header_row)
+       self._help_header = QWidget()
+       self._help_header.setLayout(header_row)
+       header_row.setContentsMargins(0, 0, 0, 0)
+       root.addWidget(self._help_header)
 
        # ── Tabs ──────────────────────────────────────────────────────
        self.tabs = QTabWidget()
@@ -6739,6 +6742,11 @@ class DAQSettingsWidget(QGroupBox):
        if tab == "App Settings" and sub is not None:
            return sub.tabText(sub.currentIndex())
        return tab
+
+   def set_help_in_title_bar(self, yes=True):
+       """Hide the in-window "?" when the host window's title-bar "?"
+       opens the help instead (see Multichannel_DAQ._SettingsDialog)."""
+       self._help_header.setVisible(not yes)
 
    def _open_help(self):
        """Show the guide, scrolled to the current tab's section. The window

@@ -338,7 +338,7 @@ Bound in **Settings → Key Mapping**. Actions: **Pen**, **Run**, **Stop**, **Cl
 | **Shortcut buttons** | Start an outside program (hover to see its path). It keeps running if GioDAQ closes. |
 | **"Name (failed)"** | A plugin that failed to load. The reason is in the Log. |
 
-- **Greyed app buttons** explain why on hover: no DAQ, *Stop the DAQ before opening…*, *Close X before using…*, or *Stop the running output…* (the Function Generator keeps the outputs while generating, even with its window closed).
+- **Greyed app buttons** explain why on hover: no DAQ, *Stop the DAQ before opening…*, *Close X before using…*, or *Stop the running output…* (the Function Generator keeps the outputs while generating, even when its window is minimized; it can't be closed until its channels are stopped).
 - **Function Generator needs an output channel.** If no output channel is ticked in **Settings → Output Channels**, clicking it shows *No Output Channels* instead of opening, with an **Open Settings** button (offered when Settings can be opened right now).
 - **Apps can take control of main-window controls while open.** Some lock Run/Stop, the channel selection, Pen, Autostop or Duration to Acquire. Hover the control: it says *"Controlled by (app name) — close it to change"* or similar.
 - Choose which buttons appear in **Settings → App Settings → App Bar**. If nothing is shown, the Apps box is hidden.

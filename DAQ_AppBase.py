@@ -34,9 +34,9 @@ import nidaqmx
 from nidaqmx.stream_writers import AnalogSingleChannelWriter
 
 from PyQt5.QtWidgets import (
-    QDialog, QGroupBox, QLabel, QFrame, QMessageBox
+    QDialog, QGroupBox, QLabel, QFrame, QMessageBox, QWhatsThis
 )
-from PyQt5.QtCore import Qt, pyqtSignal, QObject
+from PyQt5.QtCore import Qt, pyqtSignal, QObject, QEvent, QTimer
 
 # DAQ_Settings owns the channel-type tables (which nidaqmx call opens a channel
 # of each type, and what unit its range is in), so the dispatch lives there
@@ -178,7 +178,16 @@ class AOTestDialog(QDialog):
         super().__init__(parent, Qt.Window)
         if title:
             self.setWindowTitle(title)
-        self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
+        if callable(getattr(self, "_open_help", None)):
+            # The title-bar "?" opens this app's guide (see event()). Windows
+            # draws that button only on a window without Minimize/Maximize,
+            # so those are left out.
+            self.setWindowFlags(Qt.Window | Qt.WindowTitleHint
+                                | Qt.WindowSystemMenuHint
+                                | Qt.WindowCloseButtonHint
+                                | Qt.WindowContextHelpButtonHint)
+        else:
+            self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
 
         self.main_window             = main_window
         self.default_settings_output = default_settings_output
@@ -200,6 +209,26 @@ class AOTestDialog(QDialog):
         self._signals = self.SIGNALS_CLASS()
         self._signals.status_changed.connect(self._on_status_changed)
         self._signals.stop_daq_sig.connect(self._stop_daq)
+
+    def event(self, e):
+        """A click on the title-bar "?" opens the app's guide instead of
+        Qt's What's This mode (per-widget hints, which these apps don't
+        have)."""
+        if (e.type() == QEvent.EnterWhatsThisMode
+                and callable(getattr(self, "_open_help", None))):
+            QWhatsThis.leaveWhatsThisMode()
+            # Qt sends this to every open window, not just the one whose "?"
+            # was clicked; that one is the active window (the click
+            # activates it). Checked after this event returns, once any
+            # pending activation has been processed, so the guide also opens
+            # on top.
+            QTimer.singleShot(0, self._open_help_if_active)
+            return True
+        return super().event(e)
+
+    def _open_help_if_active(self):
+        if self.isActiveWindow():
+            self._open_help()
 
     # ------------------------------------------------------------------
     # AO row helpers
