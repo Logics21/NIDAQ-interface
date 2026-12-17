@@ -1,9 +1,10 @@
 
 """
-DAQ_GaugeAdder.py  —  Floating gauge windows for GioDAQ
-========================================================
+DAQ_GaugeAdder.py  —  Live gauges for GioDAQ
+=============================================
 
-Provides up to 5 independent gauge windows, each showing one channel as either:
+Sets up to 7 gauges (one row each) and shows the ticked ones together on a
+gauge page inside the same window. Each gauge shows one channel as either:
  • Line Chart  — scrolling time-series plot  (pyqtgraph PlotWidget)
  • Round Dial  — analog-style pressure/flow gauge  (custom QPainter widget)
  • Digital     — large numeric readout
@@ -12,8 +13,8 @@ Line Chart and Round Dial can also overlay saved constant limits (Y=c / X=c)
 matching the channel's unit, via per-gauge checkboxes.
 
 Each gauge can show its channel in another unit of the same quantity (psi as
-bar, gpm as lpm, a flow as drop_per_min or Sun_drop_per_min ...), picked beside its
-Open button. Only the gauge's display
+bar, gpm as lpm, a flow as drop_per_min or Sun_drop_per_min ...), picked in its
+row's Unit column. Only the gauge's display
 is converted: readings, limits and Min/Max shown in it. The recorded data and
 everything else in the program stay in the channel's own unit.
 
@@ -33,11 +34,11 @@ from PyQt5.QtWidgets import (
    QDialog, QVBoxLayout, QHBoxLayout, QGridLayout,
    QLabel, QComboBox, QDoubleSpinBox, QPushButton,
    QScrollArea, QWidget, QSizePolicy, QSpinBox, QFrame,
-   QGroupBox, QCheckBox, QRadioButton, QButtonGroup, QToolButton, QMenu,
+   QGroupBox, QCheckBox, QToolButton, QMenu,
    QActionGroup,
 )
 from PyQt5.QtCore import Qt, QTimer, QRectF, QPointF, QPoint
-from PyQt5.QtGui import QPainter, QPen, QColor, QFont, QFontMetricsF, QPolygon
+from PyQt5.QtGui import QPainter, QPen, QColor, QFont, QFontMetricsF, QPolygon, QPolygonF
 
 import pyqtgraph as pg
 from pyqtgraph import mkPen
@@ -389,9 +390,18 @@ class DialGaugeWidget(QWidget):
            x, y  = self._angle_to_xy(angle, r)
            p.drawText(QRectF(x - w / 2, y - h / 2, w, h), Qt.AlignCenter, text)
 
+   LIMIT_ARROW_H = 5   # triangle beyond each limit marker: height (radial)
+   LIMIT_ARROW_W = 5   # and base width
+
    def _draw_limits(self, p):
-       """Coloured markers at each limit value that falls within range."""
+       """Coloured markers at each limit value that falls within range: a
+       line across the tick band, ending in a small solid triangle outside
+       the rim whose point touches the line's outer end."""
        lo, hi = min(self.min_val, self.max_val), max(self.min_val, self.max_val)
+       tip, base = self.LIMIT_OUTER, self.LIMIT_OUTER + self.LIMIT_ARROW_H
+       half = self.LIMIT_ARROW_W / 2
+       arrow = QPolygonF([QPointF(0, -tip), QPointF(-half, -base),
+                          QPointF(half, -base)])
        for value, color in self._limits:
            if value < lo or value > hi:
                continue
@@ -399,6 +409,9 @@ class DialGaugeWidget(QWidget):
            p.rotate(self._value_to_angle(value))
            p.setPen(QPen(QColor(color), 0.75))   # same weight as minor ticks
            p.drawLine(0, -self.TICK_OUTER, 0, -self.LIMIT_OUTER)
+           p.setPen(Qt.NoPen)
+           p.setBrush(QColor(color))
+           p.drawPolygon(arrow)
            p.restore()
 
    def _draw_needle(self, p):
@@ -844,7 +857,7 @@ _COLUMNS = (
    ("Max",      82),
    ("Options", 130),
    ("Unit",     None),     # fixed, but measured: _unit_col_width()
-   ("",         64),       # Open button
+   ("Show",     44),       # Show on the page (checkbox)
    ("",         28),       # Remove button
 )
 _CHANNEL_MIN_W = 120
@@ -870,16 +883,17 @@ def _unit_col_width():
 class GaugeRowWidget(QWidget):
    """
    Horizontal row containing:
-     [#]  [Type ▾]  [Channel ▾]  Min [____]  Max [____]  Win [__]s  [Unit ▾]  [Open]  [✕]
+     [#]  [Type ▾]  [Channel ▾]  Min [____]  Max [____]  [Options]  [Unit ▾]  [☐ Show]  [✕]
 
-   The History (s) controls are hidden when gauge type is "Round Dial".
+   Options shows History (s) for a Line Chart, Maj. ticks for a Round Dial
+   and Decimals for a Digital readout. Show puts the gauge on the gauge page.
    """
 
    def __init__(self, row_num: int, plot_options, default_settings,
                 No_chans: int, main_window, on_remove, host=None, parent=None):
        super().__init__(parent)
-       # Places an opened gauge: in its own window or in the shared one
-       # (GaugeAdderDialog.show_gauge / release_gauge). None: own window.
+       # Places an opened gauge on the gauge page (GaugeAdderDialog
+       # show_gauge / release_gauge). None: its own window (no Gauge Adder).
        self._host             = host
        self._plot_options     = plot_options
        self._default_settings = default_settings
@@ -1006,11 +1020,17 @@ class GaugeRowWidget(QWidget):
        self._unit_combo.currentIndexChanged.connect(self._on_unit_changed)
        lay.addWidget(self._unit_combo)
 
-       # Open / Close button
-       self._open_btn = QPushButton("Open")
-       self._open_btn.setFixedWidth(widths[9])
-       self._open_btn.clicked.connect(self._toggle_gauge)
-       lay.addWidget(self._open_btn)
+       # Show on the gauge page
+       show_box = QWidget()
+       show_box.setFixedWidth(widths[9])
+       sb = QHBoxLayout(show_box)
+       sb.setContentsMargins(0, 0, 0, 0)
+       sb.setAlignment(Qt.AlignCenter)
+       self._show_chk = QCheckBox()
+       self._show_chk.setToolTip("Show this gauge on the gauge page (›)")
+       self._show_chk.toggled.connect(self._on_show_toggled)
+       sb.addWidget(self._show_chk)
+       lay.addWidget(show_box)
 
        # Remove button
        rem_btn = QPushButton("✕")
@@ -1153,21 +1173,26 @@ class GaugeRowWidget(QWidget):
 
    # ── gauge window lifecycle ────────────────────────────────────────────────
 
-   def _always_open(self):
-       """True in the Gauge Adder's "One window" mode, where every row's
-       gauge is shown and there is no Open/Close."""
-       return self._host is not None and self._host.gauges_always_open()
+   def is_shown(self):
+       """Ticked "Show": this row's gauge belongs on the gauge page."""
+       return self._show_chk.isChecked()
 
-   def _gauge_changed(self):
-       """Type, Channel or Unit changed: the open gauge shows the old choice.
-       Rebuild it where gauges are always shown; otherwise close it (Open
-       shows the new choice)."""
-       if not getattr(self, "_built", True):
-           return
-       if self._always_open():
-           self._open_gauge()          # closes the old one first
+   def set_shown(self, yes):
+       self._show_chk.setChecked(yes)       # toggled -> adds / removes it
+
+   def _on_show_toggled(self, checked):
+       if checked:
+           self._open_gauge()
        else:
            self._close_gauge()
+
+   def _gauge_changed(self):
+       """Type, Channel or Unit changed: a shown gauge shows the old choice,
+       so it is rebuilt."""
+       if not getattr(self, "_built", True):
+           return
+       if self.is_shown():
+           self._open_gauge()          # closes the old one first
 
    def _push_settings(self, *_):
        """Min/Max, History (s) and Maj. ticks take effect on an open gauge
@@ -1191,19 +1216,6 @@ class GaugeRowWidget(QWidget):
    def _decimals(self):
        """The Digital readout's decimal places, None for Auto."""
        return self._dec_spin.currentData()
-
-   def set_open_button_visible(self, yes):
-       # Keeps its space when hidden, so the columns stay under the header.
-       sp = self._open_btn.sizePolicy()
-       sp.setRetainSizeWhenHidden(True)
-       self._open_btn.setSizePolicy(sp)
-       self._open_btn.setVisible(yes)
-
-   def _toggle_gauge(self):
-       if self._gauge_window is None:
-           self._open_gauge()
-       else:
-           self._close_gauge()
 
    def _open_gauge(self):
        self._close_gauge()   # ensure clean state first
@@ -1253,8 +1265,6 @@ class GaugeRowWidget(QWidget):
        else:
            win.show()
        self._gauge_window = win
-       self._open_btn.setText("Close")
-       self._open_btn.setToolTip("Close this gauge window")
 
    def _close_gauge(self):
        if self._gauge_window is not None:
@@ -1267,14 +1277,13 @@ class GaugeRowWidget(QWidget):
            except Exception:
                pass
            self._gauge_window = None
-       self._open_btn.setText("Open")
-       self._open_btn.setToolTip("Open this gauge window")
 
    def _on_gauge_closed(self):
-       """Called when the user closes the gauge window with its own X button."""
+       """Called when a gauge closes on its own (not through this row)."""
        self._gauge_window = None
-       self._open_btn.setText("Open")
-       self._open_btn.setToolTip("Open this gauge window")
+       self._show_chk.blockSignals(True)
+       self._show_chk.setChecked(False)
+       self._show_chk.blockSignals(False)
 
    def _remove(self):
        self._close_gauge()
@@ -1285,7 +1294,7 @@ class GaugeRowWidget(QWidget):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Gauge view panel ("One window" mode)
+# Gauge page (the gauge view inside the Gauge Adder)
 # ──────────────────────────────────────────────────────────────────────────────
 
 # The gauge view's invisible grid: tiles are placed and sized in whole cells,
@@ -1448,13 +1457,18 @@ class GaugeBoard(QWidget):
                      "bottom-right corner to resize it.")
        hint.setStyleSheet("color: grey; font-size: 10px;")
        bar.addWidget(hint, 1)
+       add_all = QPushButton("Add All")
+       add_all.setToolTip("Tick Show on every gauge row, adding them all to this page.")
+       add_all.clicked.connect(lambda: self.on_add_all and self.on_add_all())
+       bar.addWidget(add_all)
        arrange = QPushButton("Auto-arrange")
        arrange.setToolTip("Lay every gauge out evenly, in the order of the rows.")
        arrange.clicked.connect(self.auto_arrange)
        bar.addWidget(arrange)
        outer.addLayout(bar)
        self._empty_lbl = QLabel(
-           "No gauges.\n\nClick ‹ to go back to the rows and add one.")
+           "No gauges on this page.\n\nClick Add All, or click ‹ and tick "
+           "Show on the gauges you want.")
        self._empty_lbl.setAlignment(Qt.AlignCenter)
        self._empty_lbl.setStyleSheet("color: grey;")
        outer.addWidget(self._empty_lbl, 1)
@@ -1505,6 +1519,8 @@ class GaugeBoard(QWidget):
    # Set by the Gauge Adder: the row ids in row order, so auto_arrange
    # lays tiles out in the same order as the rows.
    order_keys = None
+   # Set by the Gauge Adder: ticks Show on every row (the Add All button).
+   on_add_all = None
 
    def auto_arrange(self):
        """Every tile laid out evenly: one row of tiles for up to two, else
@@ -1622,7 +1638,8 @@ class GaugeBoard(QWidget):
 
 class GaugeAdderDialog(QDialog):
    """
-   Floating dialog that manages up to MAX_GAUGES gauge slots.
+   Floating dialog that manages up to MAX_GAUGES gauge rows and the gauge
+   page that shows the ticked ones (› / ‹ swaps between the two).
 
    Parameters
    ----------
@@ -1636,7 +1653,7 @@ class GaugeAdderDialog(QDialog):
        Count of hardware input channels (vs custom/virtual channels).
    """
 
-   MAX_GAUGES = 5
+   MAX_GAUGES = 7
 
    def __init__(self, main_window, plot_options, default_settings,
                 No_chans: int, parent=None):
@@ -1661,9 +1678,8 @@ class GaugeAdderDialog(QDialog):
    # ── UI ────────────────────────────────────────────────────────────────────
 
    def _build_ui(self):
-       # Setup rows | ›/‹ toggle | gauge view. In "One window" mode the toggle
-       # swaps the rows for the gauge view and back; in "Separate windows"
-       # mode only the rows show.
+       # Setup rows | ›/‹ toggle | gauge page. The toggle swaps the rows for
+       # the gauge page and back.
        main = QHBoxLayout(self)
        main.setContentsMargins(10, 10, 10, 10)
        main.setSpacing(6)
@@ -1681,11 +1697,11 @@ class GaugeAdderDialog(QDialog):
        self._view_btn.setFont(f)
        self._view_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
        self._view_btn.clicked.connect(lambda: self._set_view(not self._gauge_view))
-       self._view_btn.setVisible(False)
        main.addWidget(self._view_btn)
 
        self._board = GaugeBoard()
        self._board.order_keys = lambda: [id(r) for r in self._rows]
+       self._board.on_add_all = self._add_all
        self._board.setVisible(False)
        main.addWidget(self._board, 1)
 
@@ -1751,19 +1767,10 @@ class GaugeAdderDialog(QDialog):
 
        # Bottom toolbar
        bot = QHBoxLayout()
-       bot.addWidget(QLabel("Gauges open in:"))
-       self._mode_group = QButtonGroup(self)
-       self._separate_radio = QRadioButton("Separate windows")
-       self._separate_radio.setToolTip("Each gauge opens in its own window.")
-       self._single_radio = QRadioButton("One window")
-       self._single_radio.setToolTip(
-           "Every row's gauge is shown inside this window (no Open/Close).\n"
-           "› at the right shows them in place of these rows; ‹ comes back.")
-       for i, rb in enumerate((self._separate_radio, self._single_radio)):
-           self._mode_group.addButton(rb, i)
-           bot.addWidget(rb)
-       self._separate_radio.setChecked(True)
-       self._mode_group.buttonClicked.connect(self._on_mode_changed)
+       hint = QLabel("Tick Show to put a gauge on the gauge page; › at the "
+                     "right shows the page.")
+       hint.setStyleSheet("color: grey; font-size: 10px;")
+       bot.addWidget(hint)
        bot.addStretch()
        self._count_lbl = QLabel()
        self._count_lbl.setStyleSheet("color: grey; font-size: 10px;")
@@ -1791,10 +1798,6 @@ class GaugeAdderDialog(QDialog):
        self._rows.append(row)
        # Insert before the trailing stretch item
        self._rows_layout.insertWidget(len(self._rows) - 1, row)
-       single = self._single_window()
-       row.set_open_button_visible(not single)
-       if single:
-           row._open_gauge()
        self._update_toolbar()
        self._fit_height()
 
@@ -1832,14 +1835,8 @@ class GaugeAdderDialog(QDialog):
 
    # ── where gauges open ─────────────────────────────────────────────────────
 
-   def _single_window(self):
-       return self._single_radio.isChecked()
-
    def show_gauge(self, win, row=None):
-       """Called by a row with its new gauge: own window, or a tile here."""
-       if not self._single_window():
-           win.show()
-           return
+       """Called by a row with its new gauge: a tile on the gauge page."""
        self._board.add_gauge(win, row)
        self._update_view_btn()
 
@@ -1848,24 +1845,10 @@ class GaugeAdderDialog(QDialog):
        self._board.remove_gauge(win)
        self._update_view_btn()
 
-   def gauges_always_open(self):
-       """Rows ask this: in "One window" mode every row's gauge is shown."""
-       return self._single_window()
-
-   def _on_mode_changed(self, *_):
-       """One window: show every row's gauge here (moving any open windows
-       in). Separate windows: close them; each row's Open shows its own."""
-       single = self._single_window()
-       if not single:
-           self._set_view(False)
+   def _add_all(self):
+       """Tick Show on every row (each adds its gauge to the page)."""
        for r in self._rows:
-           r._close_gauge()
-           r.set_open_button_visible(not single)
-       if single:
-           for r in self._rows:
-               r._open_gauge()
-       self._view_btn.setVisible(single)
-       self._update_view_btn()
+           r.set_shown(True)
 
    def _update_view_btn(self):
        n = len(self._board.gauges())
@@ -1896,13 +1879,12 @@ class GaugeAdderDialog(QDialog):
    # ── cleanup ───────────────────────────────────────────────────────────────
 
    def showEvent(self, event):
-       # Reopened after a close (which closes every gauge): in "One window"
-       # mode every row's gauge is shown again.
+       # Reopened after a close (which closes every gauge): the ticked rows'
+       # gauges come back.
        super().showEvent(event)
-       if self._single_window():
-           for r in self._rows:
-               if not r.is_gauge_open():
-                   r._open_gauge()
+       for r in self._rows:
+           if r.is_shown() and not r.is_gauge_open():
+               r._open_gauge()
 
    def closeEvent(self, event):
        """Close all open gauges when the dialog is closed."""

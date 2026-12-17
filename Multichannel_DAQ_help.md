@@ -412,11 +412,11 @@ Draws fixed reference lines on the graph: a limit, a target or a sloped line. Wi
 
 ### Gauge Adder
 
-Opens up to **5** extra live displays, each in its own window or all together in the Gauge Adder window: a scrolling chart, a round dial or a big digital readout. The button is **Graph & Gauge Adder**; the window is **Gauge Adder**.
+Shows up to **7** extra live displays together on one page: scrolling charts, round dials and big digital readouts. The button is **Graph & Gauge Adder**; the window is **Gauge Adder**. It has two views: the **rows**, where each gauge is set up, and the **gauge page**. **›** at the right edge shows the page; **‹** goes back to the rows. Each view keeps its own window size.
 
 **Setting up a gauge**
 
-1. Each row is one gauge. **＋ Add Gauge**, under the last row, adds a row (up to 5); **✕** removes one.
+1. Each row is one gauge. **＋ Add Gauge**, under the last row, adds a row (up to 7); **✕** removes one.
 2. **Type**: **Line Chart**, **Round Dial** or **Digital**.
 3. **Channel**: any selected input, custom or counter channel. Output channels aren't offered.
    - Choosing a channel fills **Min** and **Max** from its Settings range (0–100 for custom and counter channels).
@@ -426,37 +426,30 @@ Opens up to **5** extra live displays, each in its own window or all together in
    - Digital: **Decimals**, Auto or 0–5. Auto shows 3 decimals below 10, 2 below 100, 1 from 100, and none for a whole number; a fixed setting keeps the readout the same length.
 5. **Unit** (optional): show this gauge in a different unit, e.g. psi as bar. The choices come from **Settings → App Settings → Units**. The box is greyed if the channel's unit has no conversions.
    - Only the gauge is converted. Recorded data stays in the channel's own unit.
-6. Click **Open**. The gauge shows *Waiting for data…* until a Run starts.
+6. Tick **Show** to put the gauge on the gauge page; untick it to take the gauge off. A gauge shows *Waiting for data…* until a Run starts.
 
-**Where gauges open**
+**The gauge page**
 
-**Gauges open in**, at the bottom of the window:
-- **Separate windows** (default): each gauge in its own window.
-- **One window**: every row's gauge is shown inside the Gauge Adder window, as tiles. There is no Open/Close: adding a row adds its gauge, **✕** removes it, and changing a row's Type, Channel or Unit updates its gauge.
-  - **›** at the right edge shows the gauges in place of the rows; **‹** goes back to the rows. Each view keeps its own window size.
-  - **Move** a gauge by dragging its title bar; **resize** it by dragging its bottom-right corner. Gauges snap to an invisible grid (8 × 6). While dragging, the grid shows faintly and the landing spot is outlined: green if it fits, red if it would overlap another gauge, in which case the gauge goes back where it was.
-  - New gauges go in the first free space: Line Chart 4 × 3 cells, Round Dial 2 × 3, Digital 2 × 2. When there's no room, all gauges are re-arranged evenly so the new one shows.
-  - **Auto-arrange** (top right of the gauge view) lays every gauge out evenly, in the order of the rows.
-  - The grid always fills the window, so gauges are shares of the window: resize the window and they all scale; opening another gauge never makes the window grow.
-
-Switching to **One window** moves any open gauge windows into it and shows every row's gauge; switching to **Separate windows** closes them, and each row's **Open** shows its own.
+- **Add All** ticks **Show** on every row. **Auto-arrange** lays every gauge out evenly, in the order of the rows.
+- **Move** a gauge by dragging its title bar; **resize** it by dragging its bottom-right corner. Gauges snap to an invisible grid (8 × 6). While dragging, the grid shows faintly and the landing spot is outlined: green if it fits, red if it would overlap another gauge, in which case the gauge goes back where it was.
+- New gauges go in the first free space: Line Chart 4 × 3 cells, Round Dial 2 × 3, Digital 2 × 2. When there's no room, all gauges are re-arranged evenly so the new one shows.
+- The grid always fills the window, so gauges are shares of the window: resize the window and they all scale; adding a gauge never makes the window grow.
 
 **Good to know**
 
 - **Min/Max are used only by the Round Dial** (the ends of its scale), so they're greyed out for the Line Chart, which scales itself, and the Digital readout.
-- Changing **Min**, **Max**, **History (s)** or **Maj. ticks** updates an open gauge straight away.
-- In Separate windows mode, changing **Type**, **Channel** or **Unit** closes the open gauge. Click **Open** again to show the new choice.
-- Closing the **Gauge Adder** window closes all its gauges. The rows are kept for the next time it's opened.
+- Changing **Min**, **Max**, **History (s)**, **Maj. ticks** or **Decimals** updates a shown gauge straight away; changing **Type**, **Channel** or **Unit** rebuilds it.
+- Closing the **Gauge Adder** window closes all its gauges. The rows and their **Show** ticks are kept, so the same gauges come back the next time it's opened.
 - After **Stop**, gauges keep showing the last data. **Clear Data** sends them back to *Waiting for data…*.
 - Gauges only display. They never affect acquisition or recording.
 
-**The gauge windows**
+**The gauges**
 
-| Type | Shows | Controls in the window |
+| Type | Shows | Controls on the gauge |
 |---|---|---|
 | **Line Chart** | Scrolling trace against time (s). | **Window (s)**: how much history to show, changed live. |
 | **Round Dial** | Needle over a 240° scale from Min to Max, plus the value as a number. If the value is outside Min–Max, the needle stops at the end but the number is still correct. | **Decimals** (0–3). |
-| **Digital** | The latest value in large digits. | None. |
+| **Digital** | The latest value in large digits, sized to fit the gauge. | None (Decimals is in its row). |
 
 **Limits on gauges.** Line Chart and Round Dial gauges show a **Limits:** row with one tick box per line saved in **Settings → App Settings → Plot Lines** with the same unit as the channel.
 
